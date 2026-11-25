@@ -31,7 +31,7 @@ virtual filesystem (VAFS). The `Auxim.Kernel` NuGet package supplies the
   service, and an API key if the provider requires one.
 
 The project currently references
-[`Auxim.Kernel` 0.1.0-alpha.1](https://www.nuget.org/packages/Auxim.Kernel/0.1.0-alpha.1),
+[`Auxim.Kernel` 0.1.0-alpha.2](https://www.nuget.org/packages/Auxim.Kernel/0.1.0-alpha.2),
 which is available on NuGet.org. A separate Kernel checkout or local package
 feed is not needed for the steps below.
 
