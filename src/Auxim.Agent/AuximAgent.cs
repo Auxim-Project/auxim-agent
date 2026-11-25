@@ -8,11 +8,10 @@ namespace Auxim.Agent;
 public sealed class AuximAgent
 {
     private readonly IAgentClient _client;
-    private readonly ToolRegistry _tools;
     private readonly AgentOptions _options;
-    private readonly IRuntimeEventSink _eventSink;
-    private readonly IRuntimeToolService _runtimeTools;
-    private readonly string _homeDirectory;
+    private readonly Func<IReadOnlyCollection<ToolDefinition>> _listTools;
+    private readonly Func<ToolCallRequest, IReadOnlyDictionary<string, object?>, CancellationToken, Task<string>> _invokeTool;
+    private readonly Func<string, CancellationToken, ValueTask>? _publishDelta;
 
     public AuximAgent(
         IAgentClient client,
@@ -21,13 +20,62 @@ public sealed class AuximAgent
         AgentOptions? options = null)
     {
         _client = client;
-        _tools = tools;
-        _runtimeTools = runtimeTools;
         _options = options ?? new AgentOptions();
-        _eventSink = _options.EventSink ?? NullAgentRuntimeEventSink.Instance;
-        _homeDirectory = string.IsNullOrWhiteSpace(_options.HomeDirectory)
+        var eventSink = _options.EventSink ?? NullAgentRuntimeEventSink.Instance;
+        var homeDirectory = string.IsNullOrWhiteSpace(_options.HomeDirectory)
             ? ConfigLoader.GetAuximHome()
             : _options.HomeDirectory;
+        _listTools = tools.List;
+        _invokeTool = (call, args, token) =>
+        {
+            var name = tools.List().FirstOrDefault(tool => MatchesName(tool, call.Name))?.Name ?? call.Name;
+            token.ThrowIfCancellationRequested();
+            return runtimeTools.InvokeAsync(_options.RunId, call.Id, name, args,
+                homeDirectory, _options.ApprovalHandler, eventSink, token);
+        };
+        if (_options.EventSink is not null)
+        {
+            _publishDelta = (delta, token) => eventSink.PublishAsync(
+                new RuntimeContentDeltaEvent(Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow, _options.RunId, delta), token);
+        }
+    }
+
+    internal AuximAgent(IAgentClient client, AuximExecutionContext context, AuximConfig configuration)
+    {
+        _client = client;
+        _options = new AgentOptions
+        {
+            Provider = configuration.Model.Provider,
+            Model = configuration.Model.Name,
+            MaxIterations = configuration.Agent.MaxIterations,
+            RunId = context.RunId,
+            EnvironmentDescription = context.EnvironmentDescription,
+        };
+        var catalog = Array.AsReadOnly(context.ListTools().Select(tool =>
+            new ToolDefinition(tool.Name, tool.Toolset, tool.Description,
+                (_, _) => throw new InvalidOperationException("Tool schemas cannot execute tools."))
+            {
+                ParametersSchema = tool.ParametersSchema,
+                ResourceAccessResolver = args => context.ResolveToolResourceAccesses(tool.Name, args),
+            }).ToArray());
+        if (catalog.Select(tool => tool.SchemaName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != catalog.Count)
+        {
+            throw new InvalidOperationException("The context tool catalog contains duplicate model tool names.");
+        }
+
+        _listTools = () => catalog;
+        _invokeTool = (call, args, token) =>
+        {
+            var tool = catalog.FirstOrDefault(tool => MatchesName(tool, call.Name))
+                ?? throw new InvalidOperationException("The requested tool is not available in this execution.");
+            token.ThrowIfCancellationRequested();
+            return context.InvokeToolAsync(tool.Name, args);
+        };
+        _publishDelta = (delta, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            return context.PublishContentDeltaAsync(delta);
+        };
     }
 
     public async Task<string> ChatAsync(string message, CancellationToken cancellationToken = default)
@@ -69,7 +117,7 @@ public sealed class AuximAgent
         return new AgentResult(response, messages);
     }
 
-    public IReadOnlyCollection<ToolDefinition> GetAvailableTools() => _tools.List();
+    public IReadOnlyCollection<ToolDefinition> GetAvailableTools() => _listTools();
 
     private string BuildSystemPrompt()
     {
@@ -86,7 +134,7 @@ public sealed class AuximAgent
         List<AgentMessage> messages,
         CancellationToken cancellationToken)
     {
-        var tools = _tools.List().ToArray();
+        var tools = GetAvailableTools().ToArray();
         for (var iteration = 0; iteration < _options.MaxIterations; iteration++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -138,19 +186,9 @@ public sealed class AuximAgent
         IReadOnlyList<ToolDefinition> tools,
         CancellationToken cancellationToken)
     {
-        if (_options.EventSink is not null && client is IStreamingToolCallingAgentClient streamingClient)
+        if (_publishDelta is not null && client is IStreamingToolCallingAgentClient streamingClient)
         {
-            return streamingClient.CompleteWithToolsStreamingAsync(
-                messages,
-                tools,
-                (delta, token) => _eventSink.PublishAsync(
-                    new RuntimeContentDeltaEvent(
-                        Guid.NewGuid().ToString("N"),
-                        DateTimeOffset.UtcNow,
-                        _options.RunId,
-                        delta),
-                    token),
-                cancellationToken);
+            return streamingClient.CompleteWithToolsStreamingAsync(messages, tools, _publishDelta, cancellationToken);
         }
 
         return client.CompleteWithToolsAsync(messages, tools, cancellationToken);
@@ -162,18 +200,9 @@ public sealed class AuximAgent
         try
         {
             var args = ParseArguments(call.ArgumentsJson);
-            var toolName = ResolveToolName(call.Name);
             cancellationToken.ThrowIfCancellationRequested();
-            var content = await _runtimeTools.InvokeAsync(
-                _options.RunId,
-                call.Id,
-                toolName,
-                args,
-                _homeDirectory,
-                _options.ApprovalHandler,
-                _eventSink,
-                cancellationToken);
-            return ToolInvocationResult.Allowed(toolName, content);
+            var content = await _invokeTool(call, args, cancellationToken);
+            return ToolInvocationResult.Allowed(call.Name, content);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -204,13 +233,9 @@ public sealed class AuximAgent
         }
     }
 
-    private string ResolveToolName(string schemaName)
-    {
-        var match = _tools.List().FirstOrDefault(tool =>
-            string.Equals(tool.SchemaName, schemaName, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(tool.Name, schemaName, StringComparison.OrdinalIgnoreCase));
-        return match?.Name ?? schemaName;
-    }
+    private static bool MatchesName(ToolDefinition tool, string name) =>
+        string.Equals(tool.SchemaName, name, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(tool.Name, name, StringComparison.OrdinalIgnoreCase);
 
     private static IReadOnlyDictionary<string, object?> ParseArguments(string argumentsJson)
     {
