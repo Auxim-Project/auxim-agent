@@ -3,6 +3,7 @@ using Auxim.Core.Approval;
 using Auxim.Core.Config;
 using Auxim.Core.Resources;
 using Auxim.Core.Runtime;
+using Auxim.Core.State;
 using Auxim.Core.Tools;
 using Auxim.Tools;
 using Xunit;
@@ -12,6 +13,167 @@ namespace Auxim.Agent.Tests;
 public sealed class AuximAgentContextExecutionTests : IDisposable
 {
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("auxim-agent-context-");
+
+    [Fact]
+    public async Task SessionTurnsReuseStructuredHistoryWithFreshCapabilitiesAndIdentities()
+    {
+        const string firstPrompt = "Create durable and temporary files.";
+        const string secondPrompt = "Read the durable file.";
+        const string thirdPrompt = "Try a second write.";
+        const string savedFile = "/workspace/shared.txt";
+        const string scratchFile = "/tmp/first-turn.txt";
+        string? temporaryPath = null;
+        var probe = Bind("fixture.tmp", (_, _) => Task.FromResult("unused"));
+        probe = probe with
+        {
+            ResourceViewBinder = view =>
+            {
+                temporaryPath = view.ResolveToHostPath("/tmp");
+                return probe with { ResourceViewBinder = null };
+            },
+        };
+        var first = new StreamingModel(
+            (messages, tools, _) =>
+            {
+                AssertPrompt(messages, ("user", firstPrompt));
+                Assert.Equal(new[] { "file_write", "fixture_tmp" }, tools.Select(tool => tool.SchemaName).Order());
+                return Calls(
+                    new("model-write", "FILE_WRITE", """{"path":"/workspace/shared.txt","content":"durable"}"""),
+                    new("model-scratch", "file.write", """{"path":"/tmp/first-turn.txt","content":"temporary"}"""));
+            },
+            (messages, _, _) =>
+            {
+                var request = Assert.Single(messages, m => m.ToolCalls is { Count: > 0 });
+                Assert.Equal(new[] { "model-write", "model-scratch" }, request.ToolCalls!.Select(call => call.Id));
+                Assert.Contains("Wrote 7 characters", ToolReply(messages, "model-write"));
+                Assert.Contains("Wrote 9 characters", ToolReply(messages, "model-scratch"));
+                Assert.Equal("temporary", File.ReadAllText(Path.Combine(temporaryPath!, "first-turn.txt")));
+                return new("Created both files.", []);
+            });
+        var second = new Model(
+            (messages, tools, _) =>
+            {
+                AssertPrompt(messages, ("user", firstPrompt), ("assistant", "Created both files."), ("user", secondPrompt));
+                var read = Assert.Single(tools);
+                Assert.Equal("file_read", read.SchemaName);
+                Assert.Throws<UnauthorizedAccessException>(() => read.ResolveResourceAccesses(Args(scratchFile)));
+                return Calls(
+                    new("model-read", "file_read", """{"path":"/workspace/shared.txt"}"""),
+                    new("model-hidden", "file_write", """{"path":"/workspace/shared.txt","content":"hidden"}"""));
+            },
+            (messages, _, _) =>
+            {
+                Assert.Equal("durable", ToolReply(messages, "model-read"));
+                Assert.Contains("not available in this execution", ToolReply(messages, "model-hidden"));
+                return new("Read the durable file.", []);
+            });
+        var third = new Model(
+            (messages, tools, _) =>
+            {
+                AssertPrompt(messages, ("user", firstPrompt), ("assistant", "Created both files."),
+                    ("user", secondPrompt), ("assistant", "Read the durable file."), ("user", thirdPrompt));
+                Assert.Equal("file_write", Assert.Single(tools).SchemaName);
+                return Calls(
+                    new("model-outside", "file_write", """{"path":"/workspace/outside.txt","content":"outside"}"""),
+                    new("model-denied", "file_write", """{"path":"/workspace/shared.txt","content":"denied"}"""));
+            },
+            (messages, _, _) =>
+            {
+                Assert.Contains("not allowed", ToolReply(messages, "model-outside"));
+                Assert.Contains("declined", ToolReply(messages, "model-denied"));
+                Assert.Contains(messages, m => m.Role == "user" && m.Content.Contains("My feedback: declined"));
+                return new("No changes made.", []);
+            });
+
+        var clients = new Queue<IAgentClient>([first, second, third]);
+        var (service, runner) = CreateRuntime(_ => clients.Dequeue(), [probe]);
+        IAuximRuntime runtime = service;
+        var events = new List<RuntimeEvent>();
+        var approvedPaths = new List<string>();
+        var firstResult = await runtime.ChatInContextAsync(new(firstPrompt), new AuximRuntimeOptions
+        {
+            AllowedToolNames = ["file.write", probe.Name],
+            ResourcePermissions = [new(ResourceAction.Write, savedFile), new(ResourceAction.Write, scratchFile)],
+            ApprovalHandler = new Approval((request, _) =>
+            {
+                approvedPaths.Add(request.Arguments["path"]!.ToString()!);
+                return Task.FromResult(ApprovalResponse.Allow(remember: true));
+            }),
+            EventSink = Collect(events),
+        });
+        var firstContext = runner.Context!;
+        AssertCommittedRun(firstResult, firstContext, events);
+        Assert.Equal(new[] { savedFile, scratchFile }, approvedPaths);
+        Assert.All(events.OfType<RuntimeApprovalResolvedEvent>(), e => Assert.True(e.Approved && !e.Remembered));
+        Assert.Equal(2, events.OfType<RuntimeApprovalResolvedEvent>().Count());
+        Assert.False(File.Exists(Path.Combine(_root.FullName, "approvals.json")));
+        Assert.Equal(2, events.OfType<RuntimeContentDeltaEvent>().Count());
+        Assert.IsType<RuntimeContentDeltaEvent>(events[1]);
+        Assert.IsType<RuntimeContentDeltaEvent>(events[^2]);
+        var started = events.OfType<RuntimeToolStartedEvent>().ToArray();
+        Assert.Equal(2, started.Length);
+        var completed = events.OfType<RuntimeToolCompletedEvent>().ToArray();
+        Assert.Equal(started.Select(e => e.ToolCallId), completed.Select(e => e.ToolCallId));
+        Assert.Equal(2, completed.Select(e => e.ToolCallId).Distinct().Count());
+        Assert.All(completed, e =>
+        {
+            Assert.Equal("succeeded", e.Outcome);
+            Assert.DoesNotContain(e.ToolCallId, new[] { "model-write", "model-scratch" });
+        });
+        Assert.NotNull(temporaryPath);
+        Assert.False(Directory.Exists(temporaryPath));
+        await AssertClosed(firstContext);
+
+        events.Clear();
+        var secondResult = await runtime.ChatInContextAsync(new(secondPrompt, SessionId: firstResult.SessionId),
+            new AuximRuntimeOptions
+            {
+                AllowedToolNames = ["file.read"],
+                ResourcePermissions = [new(ResourceAction.Read, savedFile)],
+                EventSink = Collect(events),
+            });
+        var secondContext = runner.Context!;
+        AssertCommittedRun(secondResult, secondContext, events);
+        Assert.Equal("file.read", Assert.Single(events.OfType<RuntimeToolCompletedEvent>()).ToolName);
+        Assert.Empty(events.OfType<RuntimeApprovalRequestedEvent>());
+
+        events.Clear();
+        var thirdResult = await runtime.ChatInContextAsync(new(thirdPrompt), new AuximRuntimeOptions
+        {
+            AllowedToolNames = ["file.write"],
+            ResourcePermissions = [new(ResourceAction.Write, savedFile)],
+            ApprovalHandler = new Approval((request, _) =>
+            {
+                Assert.Equal(savedFile, request.Arguments["path"]!.ToString());
+                return Task.FromResult(ApprovalResponse.Deny("declined"));
+            }),
+            EventSink = Collect(events),
+        });
+        var thirdContext = runner.Context!;
+        AssertCommittedRun(thirdResult, thirdContext, events);
+        Assert.False(Assert.Single(events.OfType<RuntimeApprovalResolvedEvent>()).Approved);
+        Assert.Equal(new[] { "denied", "denied" }, events.OfType<RuntimeToolCompletedEvent>().Select(e => e.Outcome));
+        Assert.Equal(3, new[] { firstResult.RunId, secondResult.RunId, thirdResult.RunId }.Distinct().Count());
+        Assert.Equal(3, new[] { firstContext.ExecutionId, secondContext.ExecutionId, thirdContext.ExecutionId }.Distinct().Count());
+        Assert.Equal(firstResult.SessionId, secondResult.SessionId);
+        Assert.Equal(firstResult.SessionId, thirdResult.SessionId);
+        Assert.Equal(firstResult.SessionId, runtime.GetStatus().CurrentSessionId);
+        Assert.Equal("durable", File.ReadAllText(Path.Combine(_root.FullName, "shared.txt")));
+        Assert.False(File.Exists(Path.Combine(_root.FullName, "outside.txt")));
+        var sessionPath = Assert.Single(Directory.GetFiles(Path.Combine(_root.FullName, "sessions"), "*.json"));
+        Assert.Equal(SessionPath(firstResult.SessionId), sessionPath);
+        var store = new SessionStore(_root.FullName);
+        var saved = Assert.IsType<SessionDocument>(store.TryLoad(firstResult.SessionId));
+        Assert.Equal(new[]
+        {
+            ("user", firstPrompt), ("assistant", "Created both files."),
+            ("user", secondPrompt), ("assistant", "Read the durable file."),
+            ("user", thirdPrompt), ("assistant", "No changes made."),
+        }, saved.Messages.Select(message => (message.Role, message.Content)));
+        AssertNoToolMetadata(saved.Messages);
+        await AssertClosed(secondContext);
+        await AssertClosed(thirdContext);
+    }
 
     [Fact]
     public async Task StreamingUsesBoundCatalogApprovalAndKernelEvents()
@@ -260,10 +422,13 @@ public sealed class AuximAgentContextExecutionTests : IDisposable
     }
 
     [Theory]
-    [InlineData("success")]
-    [InlineData("failure")]
-    [InlineData("cancel")]
-    public async Task KernelOwnsCleanupAcrossRunOutcomes(string outcome)
+    [InlineData("success", false)]
+    [InlineData("failure", false)]
+    [InlineData("cancel", false)]
+    [InlineData("success", true)]
+    [InlineData("failure", true)]
+    [InlineData("cancel", true)]
+    public async Task KernelOwnsCleanupAcrossRunOutcomes(string outcome, bool sessionAware)
     {
         using var cancellation = new CancellationTokenSource();
         string? temporaryPath = null;
@@ -290,9 +455,12 @@ public sealed class AuximAgentContextExecutionTests : IDisposable
                     return Calls(new ToolCallRequest("cancel", "file_write", """{"path":"/workspace/canceled.txt","content":"must not write"}"""));
                 return Answer();
             });
-        var (runtime, runner) = CreateRuntime(_ => model, [fixture]);
+        var (service, runner) = CreateRuntime(_ => model, [fixture]);
+        IAuximRuntime runtime = service;
+        var session = sessionAware ? new SessionStore(_root.FullName).NewSession() : null;
+        var before = session is null ? null : File.ReadAllText(SessionPath(session.Id));
         var events = new List<RuntimeEvent>();
-        var task = runtime.RunInContextAsync(outcome, new AuximRuntimeOptions
+        var options = new AuximRuntimeOptions
         {
             ApprovalHandler = new Approval(async (request, token) =>
             {
@@ -304,7 +472,10 @@ public sealed class AuximAgentContextExecutionTests : IDisposable
                 return ApprovalResponse.Allow();
             }),
             EventSink = Collect(events),
-        }, cancellation.Token);
+        };
+        Task task = session is null
+            ? service.RunInContextAsync(outcome, options, cancellation.Token)
+            : runtime.ChatInContextAsync(new(outcome, SessionId: session.Id), options, cancellation.Token);
 
         if (outcome == "cancel")
         {
@@ -324,18 +495,33 @@ public sealed class AuximAgentContextExecutionTests : IDisposable
         }
         else
         {
-            Assert.Equal("done", (await task).FinalResponse);
-            Assert.IsType<RuntimeRunCompletedEvent>(events[^1]);
+            var response = task is Task<AuximChatResult> chat
+                ? (await chat).FinalResponse
+                : (await (Task<AgentResult>)task).FinalResponse;
+            Assert.Equal("done", response);
+            Assert.Equal("done", Assert.IsType<RuntimeRunCompletedEvent>(events[^1]).FinalResponse);
         }
 
+        Assert.Single(events, e => e is RuntimeRunFailedEvent or RuntimeRunCompletedEvent);
+        if (session is not null)
+        {
+            AssertRunIdentity(session.Id, runner.Context!, events);
+            if (outcome != "success")
+            {
+                Assert.Equal(session.Id, Assert.IsType<RuntimeRunFailedEvent>(events[^1]).SessionId);
+                Assert.Equal(before, File.ReadAllText(SessionPath(session.Id)));
+            }
+        }
         Assert.Equal(2, model.RequestCount);
         Assert.NotNull(temporaryPath);
         Assert.False(Directory.Exists(temporaryPath));
         await AssertClosed(runner.Context!);
     }
 
-    [Fact]
-    public async Task ToolTimeoutAndFailureStayLocalToTheTool()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ToolTimeoutAndFailureStayLocalToTheTool(bool sessionAware)
     {
         using var timeout = new CancellationTokenSource();
         timeout.Cancel();
@@ -351,15 +537,101 @@ public sealed class AuximAgentContextExecutionTests : IDisposable
                 Assert.Contains("fixture failed", ToolReply(messages, "failure"));
                 return Answer();
             });
-        var (runtime, _) = CreateRuntime(_ => model,
+        var (service, runner) = CreateRuntime(_ => model,
         [
             Bind("fixture.timeout", (_, _) => Task.FromCanceled<string>(timeout.Token)),
             Bind("fixture.failure", (_, _) => Task.FromException<string>(new InvalidOperationException("fixture failed"))),
         ]);
         var events = new List<RuntimeEvent>();
-        var result = await runtime.RunInContextAsync("try tools", new AuximRuntimeOptions { EventSink = Collect(events) });
-        Assert.Equal("done", result.FinalResponse);
+        var options = new AuximRuntimeOptions { EventSink = Collect(events) };
+        if (sessionAware)
+        {
+            IAuximRuntime runtime = service;
+            var result = await runtime.ChatInContextAsync(new("try tools"), options);
+            Assert.Equal("done", result.FinalResponse);
+            AssertCommittedRun(result, runner.Context!, events);
+            var saved = new SessionStore(_root.FullName).TryLoad(result.SessionId)!;
+            Assert.Equal(new[] { ("user", "try tools"), ("assistant", "done") },
+                saved.Messages.Select(message => (message.Role, message.Content)));
+        }
+        else
+        {
+            var result = await service.RunInContextAsync("try tools", options);
+            Assert.Equal("done", result.FinalResponse);
+        }
         Assert.Equal(new[] { "failed", "failed" }, events.OfType<RuntimeToolCompletedEvent>().Select(e => e.Outcome));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StructuredToolHistoryReachesModelAndLateCancellationPreservesCompletion(bool append)
+    {
+        var store = new SessionStore(_root.FullName);
+        var session = store.NewSession();
+        var call = new ToolCallRequest("historical-id", "file_read", """{"path":"/workspace/old.txt"}""");
+        session.Messages.AddRange(
+        [
+            new("user", "Read the old file."),
+            new("assistant", "") { ToolCalls = [call] },
+            new("tool", "old contents") { Name = call.Name, ToolCallId = call.Id },
+            new("assistant", "The file was read."),
+        ]);
+        store.Save(session);
+        var before = File.ReadAllText(SessionPath(session.Id));
+        var model = new Model((messages, tools, _) =>
+        {
+            AssertPrompt(messages, ("user", "Read the old file."), ("assistant", ""),
+                ("tool", "old contents"), ("assistant", "The file was read."), ("user", "Follow up."));
+            Assert.Equal(call, Assert.Single(messages[2].ToolCalls!));
+            Assert.Equal(call.Name, messages[3].Name);
+            Assert.Equal("old contents", ToolReply(messages, call.Id));
+            Assert.Empty(tools);
+            return Answer();
+        });
+        var (service, runner) = CreateRuntime(_ => model);
+        IAuximRuntime runtime = service;
+        using var cancellation = new CancellationTokenSource();
+        var events = new List<RuntimeEvent>();
+        string? savedAtCompletion = null;
+        bool? canceledDelivery = null;
+        var result = await runtime.ChatInContextAsync(new("Follow up.", AppendToSession: append),
+            new AuximRuntimeOptions
+            {
+                AllowedToolNames = [],
+                EventSink = new DelegateRuntimeEventSink((value, token) =>
+                {
+                    events.Add(value);
+                    if (value is RuntimeRunCompletedEvent)
+                    {
+                        savedAtCompletion = File.ReadAllText(SessionPath(session.Id));
+                        canceledDelivery = token.IsCancellationRequested;
+                        cancellation.Cancel();
+                    }
+                    return ValueTask.CompletedTask;
+                }),
+            }, cancellation.Token);
+
+        Assert.Equal(session.Id, result.SessionId);
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.Equal(false, canceledDelivery);
+        AssertCommittedRun(result, runner.Context!, events);
+        Assert.Equal(savedAtCompletion, File.ReadAllText(SessionPath(session.Id)));
+        var saved = store.TryLoad(session.Id)!;
+        Assert.Equal(append ? 6 : 4, saved.Messages.Count);
+        if (append)
+        {
+            Assert.Equal(new[] { ("user", "Follow up."), ("assistant", "done") },
+                saved.Messages.Skip(4).Select(message => (message.Role, message.Content)));
+            AssertNoToolMetadata(saved.Messages.Skip(4));
+        }
+        else
+        {
+            Assert.Equal(before, savedAtCompletion);
+        }
+        Assert.Equal(call, Assert.Single(saved.Messages[1].ToolCalls!));
+        Assert.Equal(call.Id, saved.Messages[2].ToolCallId);
+        await AssertClosed(runner.Context!);
     }
 
     [Fact]
@@ -421,13 +693,54 @@ public sealed class AuximAgentContextExecutionTests : IDisposable
             validateConfig?.Invoke(config);
             return factory(config);
         }, useLegacy ? Registry : () => throw new InvalidOperationException("Legacy registry requested."), tools));
-        var runtime = new AuximRuntimeService(runner, tools, () => new Auxim.Core.State.SessionStore(_root.FullName),
+        var runtime = new AuximRuntimeService(runner, tools, () => new SessionStore(_root.FullName),
             () => new AuximConfig
             {
                 Model = new ModelConfig { Provider = "test", Name = "snapshot-model", BaseUrl = "https://snapshot.example/v1" },
                 Sandbox = new SandboxConfig { Workspace = _root.FullName },
             }, () => _root.FullName);
         return (runtime, runner);
+    }
+
+    private string SessionPath(string id) => Path.Combine(_root.FullName, "sessions", id + ".json");
+
+    private static void AssertPrompt(IReadOnlyList<AgentMessage> messages, params (string Role, string Content)[] expected)
+    {
+        Assert.Equal("system", messages[0].Role);
+        Assert.Equal(expected, messages.Skip(1).Select(message => (message.Role, message.Content)));
+    }
+
+    private static void AssertNoToolMetadata(IEnumerable<AgentMessage> messages) =>
+        Assert.All(messages, message =>
+        {
+            Assert.Null(message.ToolCalls);
+            Assert.Null(message.ToolCallId);
+            Assert.Null(message.Name);
+        });
+
+    private static void AssertCommittedRun(AuximChatResult result, AuximExecutionContext context, List<RuntimeEvent> events)
+    {
+        Assert.Equal(context.RunId, result.RunId);
+        AssertRunIdentity(result.SessionId, context, events);
+        var completed = Assert.Single(events.OfType<RuntimeRunCompletedEvent>());
+        Assert.Same(completed, events[^1]);
+        Assert.Equal(result.SessionId, completed.SessionId);
+        Assert.Equal(result.FinalResponse, completed.FinalResponse);
+        Assert.Empty(events.OfType<RuntimeRunFailedEvent>());
+    }
+
+    private static void AssertRunIdentity(string sessionId, AuximExecutionContext context, List<RuntimeEvent> events)
+    {
+        var start = Assert.Single(events.OfType<RuntimeRunStartedEvent>());
+        Assert.Same(start, events[0]);
+        Assert.Equal(sessionId, start.SessionId);
+        Assert.Equal(sessionId, context.SessionId);
+        Assert.All(events, e =>
+        {
+            Assert.Equal(context.RunId, e.RunId);
+            Assert.Equal(context.ExecutionId, e.ExecutionId);
+            Assert.Null(e.ParentExecutionId);
+        });
     }
 
     private static ToolDefinition Bind(string name, Func<IReadOnlyDictionary<string, object?>, CancellationToken, Task<string>> handler) =>
@@ -470,6 +783,13 @@ public sealed class AuximAgentContextExecutionTests : IDisposable
         {
             Context = context;
             return runner.RunInContextAsync(input, context);
+        }
+
+        public Task<AgentResult> RunInContextAsync(
+            string input, IReadOnlyList<AgentMessage> sessionContext, AuximExecutionContext context)
+        {
+            Context = context;
+            return runner.RunInContextAsync(input, sessionContext, context);
         }
     }
 

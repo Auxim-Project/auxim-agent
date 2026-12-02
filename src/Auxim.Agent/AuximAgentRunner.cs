@@ -32,13 +32,24 @@ public sealed class AuximAgentRunner : IAgentRunner
     }
 
     public Task<AgentResult> RunInContextAsync(string userInput, AuximExecutionContext context)
+        => RunContextConversationAsync(userInput, null, context);
+
+    public Task<AgentResult> RunInContextAsync(
+        string userInput, IReadOnlyList<AgentMessage> sessionContext, AuximExecutionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(sessionContext);
+        return RunContextConversationAsync(userInput, sessionContext, context);
+    }
+
+    private Task<AgentResult> RunContextConversationAsync(
+        string userInput, IReadOnlyList<AgentMessage>? history, AuximExecutionContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
         var token = context.CancellationToken;
         token.ThrowIfCancellationRequested();
         var configuration = context.Configuration;
         var agent = new AuximAgent(_contextClientFactory(configuration), context, configuration);
-        return agent.RunConversationAsync(userInput, cancellationToken: token);
+        return agent.RunConversationAsync(userInput, history, token);
     }
 
     public Task<AgentResult> RunAsync(
