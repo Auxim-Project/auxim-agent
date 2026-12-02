@@ -2,7 +2,7 @@ using Auxim.Core.Approval;
 
 namespace Auxim.Cli.Interactive;
 
-internal sealed class CliApprovalHandler(InteractiveView? view = null) : IApprovalHandler
+internal sealed class CliApprovalHandler(InteractiveView? view = null, bool allowRemember = true) : IApprovalHandler
 {
     public async Task<ApprovalResponse> RequestAsync(
         ApprovalRequest request,
@@ -12,7 +12,7 @@ internal sealed class CliApprovalHandler(InteractiveView? view = null) : IApprov
         if (Console.IsInputRedirected) return ApprovalResponse.Deny("CLI approval requires an interactive terminal.");
         try
         {
-            var decision = await ApprovalRenderer.PromptAsync(request, cancellationToken, view);
+            var decision = await ApprovalRenderer.PromptAsync(request, cancellationToken, view, allowRemember);
             // The user can interrupt while terminal modes are being restored.
             cancellationToken.ThrowIfCancellationRequested();
             return decision;

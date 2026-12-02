@@ -77,6 +77,21 @@ scrolling in History and Session Preview. Use **Copy** or Ctrl+C with a
 selection. F2 switches to the terminal's native selection when available.
 Set `AUXIM_NO_ALT_SCREEN=1` to use inline mode.
 
+To opt in to session-aware Context execution for the interactive process:
+
+```bash
+dotnet run --project src/Auxim.Cli -c Release --no-build -- --context
+```
+
+For an installed CLI, use `auxim --context`. The mode stays fixed until exit.
+Context turns use Kernel-bound file tools (`file.read`, `file.write`,
+`file.patch`, `file.list`, and `file.search` by default), the host's configured
+VAFS workspace and mounts, and a private `/tmp` that is cleaned up after each
+turn. Write approvals apply to one call only. `//` and `/tool run` are
+unavailable in this mode. `/tools` still reports the global inventory and
+`/context` still shows current session statistics. Existing sessions and
+non-interactive commands retain their usual behavior.
+
 ## CLI Commands
 
 Pass these arguments after `--` in the `dotnet run` command shown above:
@@ -84,6 +99,7 @@ Pass these arguments after `--` in the `dotnet run` command shown above:
 | Arguments | Purpose |
 | --- | --- |
 | `help` | Show command usage. |
+| `--context` | Open the interactive workspace using Context execution. |
 | `tools` | List available tools. |
 | `tool run echo text=hello` | Run a tool directly, without a model. |
 | `doctor` | Show local diagnostics; this does not test model connectivity. |
@@ -103,11 +119,13 @@ Windows. Terminal keyboard, mouse and clipboard behavior depends on the host.
 
 ### Connect a model service
 
-For chat, nonblank `AUXIM_PROVIDER`, `AUXIM_MODEL`, and `AUXIM_BASE_URL` values
+For Legacy chat, nonblank `AUXIM_PROVIDER`, `AUXIM_MODEL`, and `AUXIM_BASE_URL` values
 override `model.provider`, `model.name`, and `model.baseUrl` in `config.json`,
 respectively. These variables can come from the process environment or `.env`.
 Existing process variables take precedence: `.env` only populates variables that
-are not already set.
+are not already set. Context chat uses the provider, model, and base URL from
+the configuration snapshot for each turn. Set them in `config.json` or with
+`/model set`. API keys can still come from the environment or the credentials file.
 
 Have your provider's base URL, model ID, and any required credentials ready.
 Run the setup wizard and choose values supported by your service:
@@ -151,6 +169,7 @@ for test in configuration_cancel direct_tool_cancel history_selection input_hist
             kitty_diagnostic kitty_keys kitty_protocol terminal_modes workspace_controls; do
   PYTHONDONTWRITEBYTECODE=1 python3 "tests/pty/$test.py" || exit $?
 done
+PYTHONDONTWRITEBYTECODE=1 python3 tests/pty/context_cli.py
 ```
 
 The PTY tests inject key and mouse sequences and can use a substitute

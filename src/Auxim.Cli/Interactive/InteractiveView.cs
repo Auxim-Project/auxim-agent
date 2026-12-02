@@ -6,7 +6,8 @@ namespace Auxim.Cli.Interactive;
 // Owns session presentation and view transitions; terminal/input lifecycles stay
 // in InteractiveScreen and LineEditor, and command execution stays in the shell.
 internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOffset startedAt, IClipboard? clipboard = null,
-    TextWriter? output = null, Func<(int Width, int Height)>? size = null, bool? fixedLayout = null)
+    TextWriter? output = null, Func<(int Width, int Height)>? size = null, bool? fixedLayout = null,
+    CliExecutionMode mode = CliExecutionMode.Legacy)
 {
     private readonly IAuximRuntime _runtime = runtime;
     private TextWriter Output => output ?? Console.Out;
@@ -168,7 +169,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
                 for (var row = 1; row <= next.Height; row++) ScreenLayout.WriteRow(Output, row, next.Columns, "");
             if (next.HeaderHeight > 0)
                 ScreenLayout.WriteRow(Output, 1, next.Columns, ConsoleTheme.AlignToComposer(ConsoleTheme.Header(next.IsDashboard ? "New Chat" : _running ? RunningPage : _title,
-                    _running ? _cancelling ? "Cancelling" : "Running" : "Ready", next.ComposerWidth, decorated: true), next));
+                    _running ? _cancelling ? "Cancelling" : "Running" : "Ready", next.ComposerWidth, decorated: true, mode: mode), next));
             if (next.HeaderHeight == 2)
                 ScreenLayout.WriteRow(Output, 2, next.Columns, ConsoleTheme.AlignToComposer(ConsoleTheme.HeaderRule(next.ComposerWidth), next));
         }
@@ -453,7 +454,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     {
         if (layout.HeaderHeight > 0)
             ScreenLayout.WriteRow(Output, 1, layout.Columns, ConsoleTheme.AlignToComposer(
-                ConsoleTheme.Header(page, status, layout.ComposerWidth, decorated: true), layout));
+                ConsoleTheme.Header(page, status, layout.ComposerWidth, decorated: true, mode: mode), layout));
     }
 
     // Only called under StreamingPreview's output lock once the turn starts.
@@ -649,7 +650,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         }
         var status = _runtime.GetStatus();
         var session = NewChatSummary();
-        Console.WriteLine(ConsoleTheme.Header("New Chat", "Ready", ConsoleTheme.ContentWidth()));
+        Console.WriteLine(ConsoleTheme.Header("New Chat", "Ready", ConsoleTheme.ContentWidth(), mode: mode));
         foreach (var line in RenderDashboardLines(status, session,
             InteractiveScreen.IsAlternateScreenActive ? "alternate" : "inline", ConsoleTheme.ContentWidth()))
             Console.WriteLine(line);
@@ -686,7 +687,9 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     public void PrintHelp()
     {
         ConsoleTheme.Section("Commands");
-        ConsoleTheme.CommandGrid(InteractiveCommandCatalog.Commands);
+        ConsoleTheme.CommandGrid(InteractiveCommandCatalog.ForMode(mode));
+        if (mode == CliExecutionMode.Context)
+            ConsoleTheme.Hint("Context mode disables // and /tool run. /tools shows the global inventory.");
 
         ConsoleTheme.Section("Input");
         ConsoleTheme.Hint("mouse wheel scrolls history; Up/Down edits input", "Ctrl+P/Ctrl+N input history", "Use your terminal's selection modifier while mouse tracking is active", "Ctrl+D exit");
@@ -893,7 +896,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     private void SetTranscriptSource(IReadOnlyList<string> lines, bool startAtBottom)
     {
         _transcriptSource = UsesFixedLayout ? lines : Page == InteractivePage.Main
-            ? new[] { ConsoleTheme.Header("Main", "Ready", ConsoleTheme.ContentWidth()), "" }.Concat(lines).ToArray()
+            ? new[] { ConsoleTheme.Header("Main", "Ready", ConsoleTheme.ContentWidth(), mode: mode), "" }.Concat(lines).ToArray()
             : BuildTranscriptFrame(_title, lines);
         _transcriptWidth = ConsoleTheme.ContentWidth();
         _historyDocument = UsesFixedLayout && CanSelectTranscript ? lines as HistoryDocument : null;
@@ -1102,7 +1105,8 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
             Detail(session is null ? "No active session. Start with /new or send a message."
                 : $"Session  {session.Title} / {session.Messages.Count} messages"),
         };
-        if (width >= 60) lines.Add(Detail("Workspace  " + status.Workspace));
+        if (width >= 60)
+            lines.Add(Detail(mode == CliExecutionMode.Context ? "Workspace  Host VAFS mapping per turn" : "Workspace  " + status.Workspace));
         lines.Add("");
         lines.Add(Ansi.Bold(Ansi.Accent("Quick actions")));
         lines.Add("  " + Ansi.Accent("/new") + Ansi.Muted("      New chat"));
@@ -1420,11 +1424,12 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         var session = CurrentSession();
         var screenMode = InteractiveScreen.IsAlternateScreenActive ? "alternate" : "inline";
         ConsoleTheme.Panel("Runtime", [
+            ("execution", mode.ToString()),
             ("model", $"{status.ModelProvider}/{status.ModelName}"),
             ("session", session is null ? "Not started" : $"{session.Id} ({session.Messages.Count} messages)"),
-            ("workspace", status.Workspace),
-            ("mounts", status.MountCount.ToString()),
-            ("agent shell", "VAShell policy"),
+            ("workspace", mode == CliExecutionMode.Context ? "Host VAFS workspace per turn" : status.Workspace),
+            ("mounts", mode == CliExecutionMode.Context ? "Host VAFS mappings per turn" : status.MountCount.ToString()),
+            ("agent shell", mode == CliExecutionMode.Context ? "Unavailable" : "VAShell policy"),
             ("ui", screenMode),
             ("uptime", FormatDuration(DateTimeOffset.Now - _startedAt)),
         ]);
@@ -1454,7 +1459,8 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         ConsoleTheme.Pair("Shift+Enter", "newline only when the terminal sends an explicit modified Enter");
         ConsoleTheme.Pair("Ctrl+D", "exit from an empty prompt");
         ConsoleTheme.Pair("\\", "continue input on the next line");
-        ConsoleTheme.Pair("//", "run the rest of the line in the real shell");
+        if (mode == CliExecutionMode.Legacy)
+            ConsoleTheme.Pair("//", "run the rest of the line in the real shell");
         ConsoleTheme.Pair("/history", "open the current conversation history");
         ConsoleTheme.Pair("/jump n", "show history from turn n");
         ConsoleTheme.Pair("Esc", "clear input selection first; otherwise return from History, Sessions or New Chat");

@@ -10,9 +10,9 @@ IAuximRuntime runtime = AuximApplication.CreateRuntime();
 
 try
 {
-    if (args.Length == 0)
+    if (CliStartup.InteractiveMode(args) is { } mode)
     {
-        return await InteractiveShell.RunAsync(runtime);
+        return await InteractiveShell.RunAsync(runtime, mode);
     }
 
     var command = args.FirstOrDefault() ?? "help";
@@ -53,6 +53,7 @@ try
         default:
             Console.WriteLine("Auxim");
             Console.WriteLine("Usage:");
+            Console.WriteLine("  auxim --context");
             Console.WriteLine("  auxim chat <message>");
             Console.WriteLine("  auxim tools");
             Console.WriteLine("  auxim model show");

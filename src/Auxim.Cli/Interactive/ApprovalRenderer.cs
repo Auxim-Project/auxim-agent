@@ -7,20 +7,40 @@ namespace Auxim.Cli.Interactive;
 
 internal static class ApprovalRenderer
 {
-    internal static readonly string[] Options = ["Allow once", "Always allow", "Deny and give feedback"];
+    private static readonly (int Number, string Label)[] LegacyOptions =
+        [(1, "Allow once"), (2, "Always allow"), (3, "Deny and give feedback")];
+    private static readonly (int Number, string Label)[] ContextOptions =
+        [LegacyOptions[0], LegacyOptions[2]];
+
+    internal static int SelectOption(bool allowRemember, int selected, ConsoleKey key)
+    {
+        var options = allowRemember ? LegacyOptions : ContextOptions;
+        return key switch
+        {
+            ConsoleKey.D1 or ConsoleKey.NumPad1 => 0,
+            ConsoleKey.D2 or ConsoleKey.NumPad2 => allowRemember ? 1 : -1,
+            ConsoleKey.D3 or ConsoleKey.NumPad3 => options.Length - 1,
+            ConsoleKey.UpArrow => selected < 0 ? options.Length - 1 : Math.Max(0, selected - 1),
+            ConsoleKey.DownArrow => Math.Min(options.Length - 1, selected + 1),
+            _ => selected,
+        };
+    }
 
     public static async Task<ApprovalResponse> PromptAsync(
         ApprovalRequest request,
         CancellationToken cancellationToken,
-        InteractiveView? view = null)
+        InteractiveView? view = null,
+        bool allowRemember = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var mouse = TerminalMouse.SuspendAlternateScroll();
         using var inputOwner = TerminalInput.BeginApproval(out var inputFailure);
         if (inputOwner is null) return ApprovalResponse.Deny(inputFailure ?? "Safe terminal input is unavailable.");
 
-        var details = Describe(request);
-        var panel = view?.CanEmbedApproval == true ? new ApprovalPanel(view, details) : null;
+        var options = allowRemember ? LegacyOptions : ContextOptions;
+        var keys = allowRemember ? "1/2/3" : "1/3";
+        var details = Describe(request, allowRemember);
+        var panel = view?.CanEmbedApproval == true ? new ApprovalPanel(view, details, options) : null;
         var compact = panel is null && view?.UsesFixedLayout == true;
         // Alternate buffers may have no native scrollback. In compact fallback
         // keep every detail reachable with PgUp/PgDn using a plain console pager.
@@ -28,11 +48,11 @@ internal static class ApprovalRenderer
         var viewport = new TranscriptViewport();
         var pageHeight = 0;
         (int Width, int Height) compactSize = default;
-        var selected = 0;
+        var selected = allowRemember ? 0 : -1;
         try
         {
             if (compact) view!.SuspendLayout(clear: false);
-            if (panel is null && !compact) PrintDetails(details);
+            if (panel is null && !compact) PrintDetails(details, options, keys);
             Draw();
 
             while (true)
@@ -43,15 +63,16 @@ internal static class ApprovalRenderer
                 if (input.Kind is TerminalInputEventKind.PasteStarted or TerminalInputEventKind.Paste
                     or TerminalInputEventKind.ControlSequence or TerminalInputEventKind.EndOfInput)
                     return ApprovalResponse.Deny("Pasted, ambiguous, or closed terminal input cannot confirm approval. Retry with keyboard input.");
+                if (!allowRemember && input.Kind == TerminalInputEventKind.Ignored && selected >= 0)
+                {
+                    // An unrecognized key must not leave a previous choice armed for Enter.
+                    selected = -1;
+                    Draw();
+                }
                 if (input.Kind != TerminalInputEventKind.Key) continue;
 
                 switch (input.Key.Key)
                 {
-                    case ConsoleKey.D1 or ConsoleKey.NumPad1: selected = 0; break;
-                    case ConsoleKey.D2 or ConsoleKey.NumPad2: selected = 1; break;
-                    case ConsoleKey.D3 or ConsoleKey.NumPad3: selected = 2; break;
-                    case ConsoleKey.UpArrow: selected = Math.Max(0, selected - 1); break;
-                    case ConsoleKey.DownArrow: selected = Math.Min(Options.Length - 1, selected + 1); break;
                     case ConsoleKey.PageUp:
                     case ConsoleKey.PageDown:
                         var direction = input.Key.Key == ConsoleKey.PageUp ? -1 : 1;
@@ -59,9 +80,15 @@ internal static class ApprovalRenderer
                         else if (!compact || !viewport.ScrollClamped(direction * pageHeight, pageHeight)) continue;
                         break;
                     case ConsoleKey.Enter:
-                        if (selected < 2) return ApprovalResponse.Allow(remember: selected == 1);
-                        return ReadFeedback(panel, cancellationToken);
-                    default: continue;
+                        if (selected < 0) continue;
+                        var decision = options[selected].Number;
+                        if (decision == 3) return ReadFeedback(panel, cancellationToken);
+                        return ApprovalResponse.Allow(remember: decision == 2);
+                    default:
+                        var next = SelectOption(allowRemember, selected, input.Key.Key);
+                        if (next == selected) continue;
+                        selected = next;
+                        break;
                 }
                 Draw();
             }
@@ -80,6 +107,8 @@ internal static class ApprovalRenderer
 
         void Draw()
         {
+            var choice = selected < 0 ? "Decision: select 1 Allow once or 3 Deny"
+                : $"Decision: {options[selected].Number}. {options[selected].Label}";
             if (panel is not null) panel.Draw(selected);
             else if (compact)
             {
@@ -89,8 +118,7 @@ internal static class ApprovalRenderer
                 compactSize = (Console.WindowWidth, Console.WindowHeight);
                 var width = Math.Max(1, compactSize.Width - 1);
                 var height = Math.Max(1, compactSize.Height);
-                var choice = $"Decision: {selected + 1}. {Options[selected]}";
-                var instructions = TerminalTextLayout.Wrap("1/2/3 select · Enter confirms", width);
+                var instructions = TerminalTextLayout.Wrap($"{keys} select · Enter confirms", width);
                 var choiceRows = TerminalTextLayout.Wrap(choice, width);
                 pageHeight = Math.Max(1, height - instructions.Count - choiceRows.Count - 3);
                 viewport.Reflow(details.SelectMany(line => TerminalTextLayout.Wrap(line, width)).ToArray(),
@@ -103,7 +131,7 @@ internal static class ApprovalRenderer
             else
             {
                 // Keep details in native scrollback. Selection changes never erase it.
-                Console.WriteLine($"Decision: {selected + 1}. {Options[selected]}");
+                Console.WriteLine(choice);
             }
         }
     }
@@ -123,24 +151,25 @@ internal static class ApprovalRenderer
         return ApprovalResponse.Deny(string.IsNullOrWhiteSpace(reason) ? "User denied this tool call." : reason.Trim());
     }
 
-    private static void PrintDetails(IReadOnlyList<string> details)
+    private static void PrintDetails(IReadOnlyList<string> details, IReadOnlyList<(int Number, string Label)> options, string keys)
     {
         Console.WriteLine();
         Console.WriteLine(Ansi.Warning("SAFETY REVIEW · Tool approval required"));
         foreach (var line in details) Console.WriteLine(line);
-        foreach (var (option, i) in Options.Select((value, index) => (value, index)))
-            Console.WriteLine($"  {i + 1}. {option}");
-        Console.WriteLine("Up/Down or 1/2/3 selects · Enter confirms · Ctrl+C cancels");
+        foreach (var (number, label) in options)
+            Console.WriteLine($"  {number}. {label}");
+        Console.WriteLine($"Up/Down or {keys} selects · Enter confirms · Ctrl+C cancels");
     }
 
-    private static IReadOnlyList<string> Describe(ApprovalRequest request)
+    private static IReadOnlyList<string> Describe(ApprovalRequest request, bool allowRemember)
     {
         var lines = new List<string>
         {
             $"Tool: {Display(request.ToolName)}",
             $"Request: {Display(request.RequestId)}",
             "Risk: This tool can modify files, run commands, or change state.",
-            "Always allow remembers the requested resource permissions for future calls.",
+            allowRemember ? "Always allow remembers the requested resource permissions for future calls."
+                : "Approval applies only to this tool call.",
             "Arguments:"
         };
         foreach (var (key, value) in request.Arguments)

@@ -53,13 +53,15 @@ internal static class ConsoleTheme
     public static string StatusHint(string text) => text.StartsWith("Error:", StringComparison.Ordinal) ? Ansi.Error(text)
         : text.StartsWith("Cancelled", StringComparison.Ordinal) ? Ansi.Warning(text) : Ansi.Muted(text);
 
-    public static string Header(string page, string state, int columns, bool decorated = false)
+    public static string Header(string page, string state, int columns, bool decorated = false, CliExecutionMode? mode = null)
     {
         if (columns <= 0) return "";
         var prefix = decorated && columns >= 16 ? TerminalGlyphs.UnicodeEnabled ? "◇ " : "* " : "";
         var brandName = prefix + "AUXIM";
         var left = page.Length == 0 ? brandName : brandName + " / " + page;
-        var right = columns >= 40 ? Summarize(state, columns / 3) : "";
+        var right = mode is null
+            ? columns >= 40 ? Summarize(state, columns / 3) : ""
+            : columns >= 48 ? $"{mode} · {state}" : columns >= 16 ? mode.Value.ToString() : "";
         var stateWidth = TerminalTextLayout.Measure(right);
         var labelWidth = Math.Max(1, columns - (stateWidth > 0 ? stateWidth + 3 : 0));
         var label = Summarize(left, labelWidth);
