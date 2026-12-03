@@ -207,6 +207,42 @@ public sealed class MultilinePreviewTests : IDisposable
     }
 
     [Fact]
+    public async Task HistorySubmissionKeepsHistoryAndMakesTheWholeRunErrorScrollable()
+    {
+        using var screen = new Screen(32, 18);
+        var view = Workspace(screen);
+        view.ShowMain();
+        await using (var first = view.BeginStreamingPreview("first question"))
+        {
+            await OpenLiveHistory(first);
+            await first.FinishAsync("cancelled");
+            view.EndRun("Cancelled");
+        }
+
+        view.PrepareConversation();
+        Assert.Equal(InteractivePage.History, view.Page);
+        await using var preview = view.BeginStreamingPreview("second question");
+        await preview.PublishAsync(Delta("live second reply"), default);
+        await WaitUntilAsync(() => screen.Visible.Contains("live second reply", StringComparison.Ordinal));
+        Assert.Contains("AUXIM / History", screen.Visible);
+
+        await preview.FinishAsync("failed");
+        var details = string.Join('\n', Enumerable.Repeat("中文🙂 provider detail", 30));
+        view.EndRun(status: "Run failed", error: $"HTTP 402\n{details}\nend of provider details");
+        Assert.Equal(InteractivePage.History, view.Page);
+        Assert.Contains("Error: HTTP 402", screen.Visible);
+        Assert.DoesNotContain("end of provider details", screen.Visible);
+        view.ScrollTranscript(1000, static () => { });
+        Assert.Contains("end of provider details", screen.Visible);
+
+        view.NavigateBack();
+        Assert.Equal(InteractivePage.Main, view.Page);
+        view.PrintHistory([]);
+        Assert.Contains("Error: HTTP 402", screen.Visible);
+        Assert.Equal(0, screen.Clears);
+    }
+
+    [Fact]
     public async Task WorkspaceObservesResizeWithoutADeltaButPausesPaintingDuringApproval()
     {
         using var screen = new Screen(80, 24);

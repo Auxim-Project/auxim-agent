@@ -155,13 +155,7 @@ internal static class InteractiveShell
                 {
                     await preview.FinishAsync("failed");
                     _view.RetainIncompletePreview(preview.IncompleteLines);
-                    _view.EndRun($"Error: {exception.Message}");
-                    if (!_view.UsesFixedLayout)
-                    {
-                        Console.WriteLine();
-                        Console.WriteLine(Ansi.Error($"Error: {exception.Message}"));
-                        Console.WriteLine();
-                    }
+                    _view.EndRun(status: "Run failed", error: exception.Message);
                 }
                 finally
                 {

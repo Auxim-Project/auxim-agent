@@ -31,6 +31,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     private InteractivePage? _paintedRunPage;
     private string? _paintedRunHint;
     private IReadOnlyList<string> _incompletePreview = [];
+    private IReadOnlyList<string> _runError = [];
     public void MarkCancelling() => _cancelling = true;
     public void RetainIncompletePreview(IReadOnlyList<string> lines) => _incompletePreview = lines;
     private string _title = "New Chat";
@@ -344,36 +345,38 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         if (restoreMouse) ApplyMousePolicy();
     }
 
-    public void EndRun(string? status = null, string? response = null)
+    public void EndRun(string? status = null, string? response = null, string? error = null)
     {
         _running = false;
+        _inputRows = 1;
+        _runError = error is null ? [] : TerminalTextLayout.Plain("Error: " + error).ReplaceLineEndings("\n").Split('\n');
         _lastOutcome = status ?? "Completed";
         if (_runStarted is { } start)
             _lastOutcome += $" · {FormatDuration(DateTimeOffset.Now - start)}";
         _latestReply = response is null ? null : MarkdownConsoleRenderer.RenderToLines(response)
             .Select(TerminalTextLayout.Plain).FirstOrDefault(line => !string.IsNullOrWhiteSpace(line));
-        _notice = status ?? "";
+        _notice = error is not null ? "Run failed · /history for details" : status ?? "";
+        if (Page == InteractivePage.History)
+        {
+            _title = "History";
+            var history = HistoryLines(GetCurrentTurns());
+            if (_historySelection.HasRange)
+            {
+                if (!_historySelection.CanKeepPrefix(_liveSavedLines, history.Lines)
+                    && !HistorySelection.SameDocument(_completedPreviewLines, history.Lines))
+                    ResetHistorySelection("Selection cleared · transcript replaced");
+                else if (_copy is null) _copyStatus = null;
+            }
+            _historySelection.StopDrag();
+            SetTranscriptSource(history, startAtBottom: _followLive && _runError.Count == 0);
+            if (!_followLive) _transcript.ScrollClamped(_liveHistoryOffset, _lastPageHeight);
+            else ScrollToRunError();
+            _notice = HistoryMouseHint;
+        }
         if (UsesFixedLayout)
         {
             _suspended = false;
-            _inputRows = 1;
             _turnContext = ReadMainContext();
-            if (Page == InteractivePage.History)
-            {
-                _title = "History";
-                var history = HistoryLines(GetCurrentTurns());
-                if (_historySelection.HasRange)
-                {
-                    if (!_historySelection.CanKeepPrefix(_liveSavedLines, history.Lines)
-                        && !HistorySelection.SameDocument(_completedPreviewLines, history.Lines))
-                        ResetHistorySelection("Selection cleared · transcript replaced");
-                    else if (_copy is null) _copyStatus = null;
-                }
-                _historySelection.StopDrag();
-                SetTranscriptSource(history, startAtBottom: _followLive);
-                if (!_followLive) _transcript.ScrollClamped(_liveHistoryOffset, _lastPageHeight);
-                _notice = HistoryMouseHint;
-            }
             _liveTranscript = null;
             _liveSavedLines = [];
             _completedPreviewLines = null;
@@ -386,7 +389,17 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
             SyncHistoryCopyControl();
             ApplyMousePolicy();
         }
-        else SetTranscriptSource(MainLines(), startAtBottom: false);
+        else
+        {
+            if (Page == InteractivePage.Main) SetTranscriptSource(MainLines(), startAtBottom: false);
+            if (_runError.Count > 0)
+            {
+                Output.WriteLine();
+                foreach (var line in _runError.SelectMany(line => TerminalTextLayout.Wrap(line, ConsoleTheme.ContentWidth())))
+                    Output.WriteLine(Ansi.Error(line));
+                Output.WriteLine();
+            }
+        }
     }
 
     public bool IsTranscript => _transcript.IsActive;
@@ -412,10 +425,9 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _lastOutcome = _latestReply = null;
         _turnActivity = new MainRunActivity();
         _turnContext = ReadMainContext();
-        Page = InteractivePage.Main;
-        _title = "Main";
         _cancelling = _paintedCancelling = false;
         _incompletePreview = [];
+        _runError = [];
         _running = true;
         if (UsesFixedLayout)
         {
@@ -577,6 +589,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
             if (capacity >= 10) rows.Add(Detail(_turnContext[1], width));
         }
         rows.Add(Ansi.Bold(Ansi.Accent($"Activity · {ConsoleTheme.Summarize(CleanSummary(status), Math.Max(1, width - 11))}")));
+        if (_runError.Count > 0) rows.Add(Detail("Error details: /history", width));
 
         var preview = _latestReply ?? (_running || _lastOutcome?.StartsWith("Completed", StringComparison.Ordinal) == false
             ? activity.Preview : "");
@@ -722,15 +735,35 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     private HistoryDocument HistoryLines(IEnumerable<SessionTurn> turns)
     {
         var lines = RenderTurnsToLines(turns);
-        if (_incompletePreview.Count == 0) return lines;
-        return new([.. lines.Lines, new("", Decoration: true), new(Ansi.Warning(IncompleteHistoryLabel), Decoration: true),
-            .. _incompletePreview.Select(StreamingTranscript.DescribeLine)]);
+        if (_incompletePreview.Count == 0 && _runError.Count == 0) return lines;
+        var result = lines.Lines.ToList();
+        if (_incompletePreview.Count > 0)
+        {
+            result.Add(new("", Decoration: true));
+            result.Add(new(Ansi.Warning(IncompleteHistoryLabel), Decoration: true));
+            result.AddRange(_incompletePreview.Select(StreamingTranscript.DescribeLine));
+        }
+        if (_runError.Count > 0)
+        {
+            result.Add(new("", Decoration: true));
+            result.Add(new(Ansi.Warning("Run error · not saved"), Decoration: true));
+            result.AddRange(_runError.Select(line => new HistoryLine(line)));
+        }
+        return new(result);
+    }
+
+    private void ScrollToRunError()
+    {
+        if (_runError.Count == 0 || _historyDocument is null) return;
+        var heading = _historyDocument.Lines.Count - _runError.Count - 1;
+        var offset = _historyRows.TakeWhile(row => row.Line < heading).Count();
+        _transcript.ScrollClamped(offset - _transcript.Offset, _lastPageHeight);
     }
 
     public void PrintHistory(IReadOnlyList<string> args)
     {
         var turns = GetCurrentTurns();
-        if (turns.Count == 0 && _incompletePreview.Count == 0)
+        if (turns.Count == 0 && _incompletePreview.Count == 0 && _runError.Count == 0)
         {
             PrintStatus("No turns in the current session.");
             return;
@@ -741,7 +774,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         OpenTranscript(
             $"Conversation History ({turns.Count} {(turns.Count == 1 ? "turn" : "turns")})",
             HistoryLines(turns.Skip(start)),
-            startAtBottom: false);
+            startAtBottom: false, focusRunError: args.Count == 0);
     }
 
     public void ShowTurn(IReadOnlyList<string> args)
@@ -869,12 +902,11 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _latestReply = MarkdownConsoleRenderer.RenderToLines(response).Select(TerminalTextLayout.Plain)
             .FirstOrDefault(line => !string.IsNullOrWhiteSpace(line));
         _mainSessionId = _runtime.GetStatus().CurrentSessionId;
-        ShowMain();
-        if (!UsesFixedLayout)
-            foreach (var line in _mainResult) Console.WriteLine(line);
+        if (Page != InteractivePage.History) ShowMain();
+        foreach (var line in _mainResult) Console.WriteLine(line);
     }
 
-    private void OpenTranscript(string title, IReadOnlyList<string> lines, bool startAtBottom, Action? redrawPrompt = null, InteractivePage page = InteractivePage.History, int initialOffset = 0)
+    private void OpenTranscript(string title, IReadOnlyList<string> lines, bool startAtBottom, Action? redrawPrompt = null, InteractivePage page = InteractivePage.History, int initialOffset = 0, bool focusRunError = false)
     {
         if (page != InteractivePage.History || Page != InteractivePage.History) _historyTextSelection = false;
         ResetHistorySelection();
@@ -889,6 +921,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _running = false;
         SetTranscriptSource(lines, startAtBottom);
         _transcript.ScrollClamped(initialOffset, _lastPageHeight);
+        if (focusRunError) ScrollToRunError();
         ApplyMousePolicy();
         RenderTranscriptViewport(redrawPrompt, force: true);
     }
@@ -898,12 +931,12 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _transcriptSource = UsesFixedLayout ? lines : Page == InteractivePage.Main
             ? new[] { ConsoleTheme.Header("Main", "Ready", ConsoleTheme.ContentWidth(), mode: mode), "" }.Concat(lines).ToArray()
             : BuildTranscriptFrame(_title, lines);
-        _transcriptWidth = ConsoleTheme.ContentWidth();
+        var size = TerminalSize();
+        ScreenLayout? layout = UsesFixedLayout ? ScreenLayout.Create(size.Width, size.Height, inputRows: _inputRows) : null;
+        _transcriptWidth = layout?.ContentWidth ?? ConsoleTheme.ContentWidth();
         _historyDocument = UsesFixedLayout && CanSelectTranscript ? lines as HistoryDocument : null;
         var physicalRows = LayoutFixedTranscript(_transcriptWidth);
-        var size = TerminalSize();
-        _lastPageHeight = UsesFixedLayout ? ScreenLayout.Create(size.Width, size.Height, inputRows: _inputRows).ContentHeight
-            : HistoryLayout(_transcriptWidth, WindowHeight(), physicalRows.Count).BodyHeight;
+        _lastPageHeight = layout?.ContentHeight ?? HistoryLayout(_transcriptWidth, WindowHeight(), physicalRows.Count).BodyHeight;
         _transcript.Open(physicalRows, startAtBottom, _lastPageHeight);
     }
 
@@ -927,7 +960,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         {
             if (delta == 0 || !wheel && delta > 0) return;
             var turns = GetCurrentTurns();
-            if (turns.Count == 0 && _incompletePreview.Count == 0) return;
+            if (turns.Count == 0 && _incompletePreview.Count == 0 && _runError.Count == 0) return;
             // A wheel gesture enters History once; subsequent gestures only move its viewport.
             Page = InteractivePage.History;
             _historyTextSelection = false;
@@ -955,10 +988,10 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         if (_newSessionPending) _runtime.CreateSession(_pendingSessionTitle);
         _pendingSessionTitle = null;
         _newSessionPending = false;
+        ResetMainResultIfSessionChanged();
+        if (Page == InteractivePage.History) return;
         Page = InteractivePage.Main;
         _title = "Main";
-        ResetMainResultIfSessionChanged();
-        // Cancellation restores the working surface, not the History viewport it was launched from.
         SetTranscriptSource(MainLines(), startAtBottom: false);
     }
 
@@ -1086,6 +1119,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _mainResult = [];
         _lastOutcome = _latestReply = null;
         _incompletePreview = [];
+        _runError = [];
         _turnActivity = null;
         _turnContext = [];
         _runStarted = null;
@@ -1115,13 +1149,14 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         lines.Add("");
         lines.Add(Ansi.Bold(Ansi.Accent("Recent activity")));
         lines.Add(Detail(_running ? "Running" : _lastOutcome ?? "No activity in this CLI session."));
+        if (_runError.Count > 0) lines.Add(Detail("Error details: /history"));
         foreach (var activity in _turnActivity?.Events ?? []) lines.Add(Detail(activity));
         if (_latestReply is not null && UsesFixedLayout) lines.Add(Detail("Latest reply  " + _latestReply));
         if (_incompletePreview.Count > 0)
         {
             var excerpt = _incompletePreview.Where(line => !string.IsNullOrWhiteSpace(line)
                 && !line.Contains("Assistant  streaming", StringComparison.OrdinalIgnoreCase)).TakeLast(6);
-            lines.InsertRange(0, new[] { Ansi.Warning("Cancelled preview · not saved") }
+            lines.InsertRange(0, new[] { Ansi.Warning(_runError.Count > 0 ? IncompleteHistoryLabel : "Cancelled preview · not saved") }
                 .Concat(excerpt.Select(TerminalTextLayout.Plain)).Concat(new[] { "" }));
         }
         return lines;

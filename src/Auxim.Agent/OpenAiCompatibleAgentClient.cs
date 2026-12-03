@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Auxim.Core.Runtime;
 using Auxim.Core.Tools;
 
@@ -9,6 +10,18 @@ namespace Auxim.Agent;
 
 public sealed class OpenAiCompatibleAgentClient : IStreamingToolCallingAgentClient
 {
+    private static readonly Regex ErrorCredential = new("""
+        (?ix)
+        (?<label> ["']? \b (?: api[-_]?key | access[-_]?token | refresh[-_]?token | token | password | client[-_]?secret | secret ) ["']?
+            \s* [:=] \s* )
+        (?: "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' | [^\s,;}\]&]+ )
+        """, RegexOptions.CultureInvariant);
+    private static readonly Regex ErrorAuthorization = new(
+        """(\bBearer|\bAuthorization["']?\s*:\s*["']?Basic)\s+[^\s"'\\,;}\]&]+""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ErrorControlSequence = new(
+        "\u001b\\[[0-?]*[ -/]*[@-~]", RegexOptions.CultureInvariant);
+
     private readonly HttpClient _httpClient;
     private readonly string _model;
 
@@ -64,8 +77,7 @@ public sealed class OpenAiCompatibleAgentClient : IStreamingToolCallingAgentClie
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException(
-                $"Model request failed with HTTP {(int)response.StatusCode}: {responseBody}");
+            throw ModelRequestError(response, responseBody);
         }
 
         var completion = JsonSerializer.Deserialize<ChatCompletionResponse>(responseBody, JsonOptions());
@@ -113,8 +125,7 @@ public sealed class OpenAiCompatibleAgentClient : IStreamingToolCallingAgentClie
         if (!response.IsSuccessStatusCode)
         {
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            throw new InvalidOperationException(
-                $"Model request failed with HTTP {(int)response.StatusCode}: {responseBody}");
+            throw ModelRequestError(response, responseBody);
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -195,6 +206,20 @@ public sealed class OpenAiCompatibleAgentClient : IStreamingToolCallingAgentClie
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         PropertyNameCaseInsensitive = true,
     };
+
+    private InvalidOperationException ModelRequestError(HttpResponseMessage response, string body)
+    {
+        var detail = ErrorControlSequence.Replace(body, "");
+        detail = ErrorAuthorization.Replace(detail, "$1 [redacted]");
+        detail = ErrorCredential.Replace(detail, "${label}\"[redacted]\"");
+        if (_httpClient.DefaultRequestHeaders.Authorization?.Parameter is { Length: > 0 } credential)
+        {
+            detail = detail.Replace(credential, "[redacted]", StringComparison.Ordinal)
+                .Replace(JsonSerializer.Serialize(credential)[1..^1], "[redacted]", StringComparison.Ordinal);
+        }
+        detail = new string(detail.Where(c => !char.IsControl(c) || c is '\r' or '\n' or '\t').ToArray());
+        return new InvalidOperationException($"Model request failed with HTTP {(int)response.StatusCode}: {detail}");
+    }
 
     private static HttpClient CreateHttpClient(Uri endpoint)
     {

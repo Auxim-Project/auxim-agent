@@ -93,12 +93,39 @@ public sealed class AgentClientTests
         Assert.Equal("{\"path\":\"/workspace/README.md\"}", call.ArgumentsJson);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HttpPaymentErrorPreservesFullDetailsAndRedactsCredentials(bool streaming)
+    {
+        const string credential = "fixture-configured-key";
+        var details = string.Join('\n', Enumerable.Repeat("基本套餐 · Basic plan 🙂", 40));
+        var body = $"\u001b[2JPayment required\n{details}\nEcho {credential}\n"
+            + "Authorization: Bearer fixture-header-value\n\"api_key\":\"fixture-body-value\"\nEnd of details";
+        using var http = new HttpClient(new CaptureHandler(body, HttpStatusCode.PaymentRequired));
+        var client = new OpenAiCompatibleAgentClient("https://example.test/v1", credential, "test-model", http);
+        AgentMessage[] messages = [new("user", "hello")];
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => streaming
+            ? client.CompleteWithToolsStreamingAsync(messages, [], (_, _) => ValueTask.CompletedTask, default)
+            : client.CompleteWithToolsAsync(messages, [], default));
+
+        Assert.StartsWith("Model request failed with HTTP 402: Payment required\n", error.Message);
+        Assert.Contains(details, error.Message);
+        Assert.EndsWith("End of details", error.Message);
+        Assert.DoesNotContain("fixture-", error.Message);
+        Assert.DoesNotContain('\u001b', error.Message);
+        Assert.Contains("Authorization: Bearer [redacted]", error.Message);
+    }
+
     private sealed class CaptureHandler : HttpMessageHandler
     {
         private readonly string _responseBody;
+        private readonly HttpStatusCode _status;
 
-        public CaptureHandler(string? responseBody = null)
+        public CaptureHandler(string? responseBody = null, HttpStatusCode status = HttpStatusCode.OK)
         {
+            _status = status;
             _responseBody = responseBody ?? """
                 {
                   "choices": [
@@ -120,7 +147,7 @@ public sealed class AgentClientTests
             CancellationToken cancellationToken)
         {
             RequestBody = await request.Content!.ReadAsStringAsync(cancellationToken);
-            return new HttpResponseMessage(HttpStatusCode.OK)
+            return new HttpResponseMessage(_status)
             {
                 Content = new StringContent(_responseBody),
             };
