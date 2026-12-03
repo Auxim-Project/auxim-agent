@@ -127,7 +127,7 @@ for mode,w in [('alternate',80),('alternate',32),('inline',80),('no-color',80),(
  def messages():return [x for f in home.glob('sessions/*.json') for x in json.loads(f.read_text())['messages']]
  def active(n):return data.rfind(f'\x1b[?{n}h'.encode())>data.rfind(f'\x1b[?{n}l'.encode())
  try:
-  wait('auxim' if mode in ('inline','dumb') else 'Message Auxim...');
+  wait('auxim' if mode in ('inline','dumb') else 'Ask a question');
   if mode!='dumb':assert flags[screen]==1 and queries>=2
   initial=termios.tcgetattr(m);assert bool(initial[3]&termios.ISIG)==(mode!='raw-key')
   # Encoded Ctrl+C clears the idle draft; encoded Enter submits after newline edits.

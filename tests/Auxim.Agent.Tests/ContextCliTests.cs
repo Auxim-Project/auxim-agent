@@ -85,7 +85,8 @@ public sealed class ContextCliTests : IDisposable
         Assert.Equal(context ? 0 : 1, probe.LegacyCalls);
         Assert.Equal(["question", "committed answer"],
             runtime.GetSession(runtime.GetStatus().CurrentSessionId)!.Messages.Select(m => m.Content));
-        Assert.Contains("committed answer", string.Join('\n', view.MainLines()));
+        Assert.Contains("Response", output.ToString());
+        Assert.Contains("committed answer", output.ToString());
     }
 
     [Fact]

@@ -103,7 +103,7 @@ internal readonly record struct InputRow(string Text, int CursorColumn)
     {
         // Placeholder text is a projection only; Text and CursorColumn still
         // describe the empty draft and its real insertion point.
-        var display = placeholder ? Text + " Message Auxim..." : Text;
+        var display = placeholder ? Text + " " + ConsoleTheme.ComposerPlaceholder : Text;
         display = layout.InputColumns == 0 ? "" : TerminalTextLayout.Wrap(display, layout.InputColumns)[0];
         layout.WriteComposerRow(output, layout.InputRow,
             ConsoleTheme.FrameComposerLine(ConsoleTheme.ComposerLine(display, layout.ComposerInnerWidth, placeholder), layout));

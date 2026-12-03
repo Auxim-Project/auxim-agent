@@ -101,21 +101,48 @@ public sealed class NavigationTests : IDisposable
         Assert.Equal(InteractivePage.NewChat, _view.Page);
     }
 
-    [Fact]
-    public void MainHasRealSectionsAndDoesNotInventActivityFromSavedMessages()
+    [Theory]
+    [InlineData(79, 16)]
+    [InlineData(31, 18)]
+    public void IdleMainOffersTasksBeforeStatusAndCommandsWithoutInventingActivity(int width, int height)
     {
         var session = _store.NewSession("Existing");
         _store.AppendTurn(session, "question", "Tool phantom completed");
         _view.Initialize();
-        var text = string.Join("\n", _view.MainLines().Select(TerminalTextLayout.Plain));
+        var rows = _view.MainLines(width, height).Select(TerminalTextLayout.Plain).ToArray();
+        var text = string.Join('\n', rows);
+        Assert.StartsWith("Describe a task", text, StringComparison.Ordinal);
+        Assert.Contains("Explain recursion.", text);
+        Assert.Contains("Draft a reply.", text);
+        Assert.Contains("Summarize pasted notes.", text);
         Assert.Contains("Agent / Session", text);
-        Assert.Contains("Recent activity", text);
-        Assert.Contains("Quick actions", text);
+        Assert.Contains("Commands", text);
+        Assert.Contains("in the Composer", text);
+        Assert.True(text.IndexOf("Summarize pasted notes.", StringComparison.Ordinal)
+            < text.IndexOf("Agent / Session", StringComparison.Ordinal));
+        Assert.True(text.IndexOf("Agent / Session", StringComparison.Ordinal)
+            < text.IndexOf("Commands", StringComparison.Ordinal));
         Assert.Contains("/new", text); Assert.Contains("/session", text); Assert.Contains("/history", text);
-        Assert.Contains("No activity in this CLI session.", text);
+        Assert.DoesNotContain("activity", text, StringComparison.OrdinalIgnoreCase);
+        Assert.All(rows, row => Assert.True(TerminalTextLayout.Measure(row) <= width));
+        Assert.True(rows.Length <= height);
         Assert.DoesNotContain("phantom", text);
         _view.ScrollTranscript(1, () => throw new Exception("Main downward scroll must not redraw"));
         Assert.Equal(InteractivePage.Main, _view.Page);
+    }
+
+    [Theory]
+    [InlineData("local", "echo", "Local echo: run /model set.")]
+    [InlineData("openai-compatible", "placeholder", "Set a model with /model set.")]
+    [InlineData("openai-compatible", "configured-model", null)]
+    public void ContextMainShowsSetupOnlyForKnownIncompleteModelSettings(string provider, string model, string? hint)
+    {
+        var runtime = new AuximRuntimeService(null!, sessionStoreFactory: () => _store, configLoader: () =>
+            new AuximConfig { Model = new ModelConfig { Provider = provider, Name = model } }, homeDirectory: () => _home);
+        var view = new InteractiveView(runtime, DateTimeOffset.Now, mode: Auxim.Cli.CliExecutionMode.Context);
+        var text = string.Join('\n', view.MainLines(79, 16).Select(TerminalTextLayout.Plain));
+        if (hint is null) Assert.DoesNotContain("/model set", text);
+        else Assert.Contains(hint, text);
     }
 
     [Fact]

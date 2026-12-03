@@ -130,7 +130,7 @@ def run(home, kitty):
         assert b"OPENAI_API_KEY=complete-test-key" in secrets.read_bytes()
         if kitty:
             wait(b"Press Enter to return", start)
-            step(b"\r", b"Message Auxim...")
+            step(b"\r", b"Ask a question")
         verify_composer()
 
         saved = (config.read_bytes(), secrets.read_bytes())

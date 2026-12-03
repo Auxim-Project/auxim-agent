@@ -9,6 +9,8 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     TextWriter? output = null, Func<(int Width, int Height)>? size = null, bool? fixedLayout = null,
     CliExecutionMode mode = CliExecutionMode.Legacy)
 {
+    private static readonly string[] TaskExamples = ["Explain recursion.", "Draft a reply.", "Summarize pasted notes."];
+    private const string CompactCommands = "  /new /session /history";
     private readonly IAuximRuntime _runtime = runtime;
     private TextWriter Output => output ?? Console.Out;
     private readonly IClipboard _clipboard = clipboard ?? new Clipboard();
@@ -46,12 +48,11 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     private bool _newSessionPending = true;
     private string? _pendingSessionTitle;
     private string? _mainSessionId;
-    private IReadOnlyList<string> _mainResult = [];
     private MainRunActivity? _turnActivity;
     private IReadOnlyList<string> _turnContext = [];
     private DateTimeOffset? _runStarted;
     private string? _lastOutcome;
-    private string? _latestReply;
+    private IReadOnlyList<HistoryLine> _latestReply = [];
     private IReadOnlyList<string> _paintedRows = [];
     private ScreenLayout? _paintedLayout;
     private IReadOnlyList<AuximRuntimeSessionSummary> _allResumeSessions = [];
@@ -152,7 +153,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         if (heightOnly && previous is { } prior)
         {
             var first = next.IsDashboard ? Math.Min(prior.WelcomeRow, next.WelcomeRow) : Math.Min(prior.ComposerTop, next.ComposerTop);
-            var last = next.IsDashboard ? Math.Max(prior.ShortcutsRow, next.ShortcutsRow) : next.Height;
+            var last = next.IsDashboard ? Math.Min(next.Height, Math.Max(prior.ShortcutsRow, next.ShortcutsRow) + 1) : next.Height;
             for (var row = first; row <= last; row++) ScreenLayout.WriteRow(Output, row, next.Columns, "");
         }
         else
@@ -176,7 +177,8 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         }
         if (next.IsDashboard)
         {
-            foreach (var (row, text) in RenderWelcomeRows(next, _runtime.GetStatus(), NewChatSummary()))
+            var status = _runtime.GetStatus();
+            foreach (var (row, text) in RenderWelcomeRows(next, status, NewChatSummary(), ModelSetupHint(status)))
                 ScreenLayout.WriteRow(Output, row, next.Columns, text);
         }
         else if (!_running) DrawFixedContent();
@@ -193,9 +195,9 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         {
             rows = ResumeRows(layout);
         }
-        else if (Page == InteractivePage.Main && _turnActivity is not null)
+        else if (Page == InteractivePage.Main)
         {
-            rows = WorkspaceRows(layout);
+            rows = _turnActivity is not null ? WorkspaceRows(layout) : MainLines(layout.ContentWidth, layout.ContentHeight);
         }
         else if (IsTranscript)
         {
@@ -241,7 +243,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     }
 
     internal static IReadOnlyList<(int Row, string Text)> RenderWelcomeRows(
-        ScreenLayout layout, AuximRuntimeStatus status, AuximRuntimeSession session)
+        ScreenLayout layout, AuximRuntimeStatus status, AuximRuntimeSession session, string? setupHint = null)
     {
         var rows = new List<(int Row, string Text)>();
         var title = Ansi.Bold(Ansi.Text(ConsoleTheme.WelcomeTitle));
@@ -250,12 +252,19 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         {
             rows.Add((layout.WelcomeRow, ConsoleTheme.CenterLine(title, layout)));
             rows.Add((layout.WelcomeRow + 1, ConsoleTheme.CenterLine(subtitle, layout)));
+            var examples = string.Join("  ", TaskExamples);
+            if (TerminalTextLayout.Measure(examples) > layout.ComposerWidth) examples = TaskExamples[0];
+            rows.Add((layout.WelcomeRow + 2, ConsoleTheme.CenterLine(Ansi.Muted(examples), layout)));
+            if (setupHint is not null && layout.ShortcutsRow + 1 < layout.MetadataRow)
+                rows.Add((layout.ShortcutsRow + 1, ConsoleTheme.CenterLine(Ansi.Muted(setupHint), layout)));
         }
         else
         {
             var limit = layout.MetadataRow > 0 ? layout.MetadataRow - 1 : layout.ShortcutsRow;
             var lines = TerminalTextLayout.WrapStyled(title, Math.Max(1, layout.ComposerWidth))
-                .Concat(TerminalTextLayout.WrapStyled(subtitle, Math.Max(1, layout.ComposerWidth)));
+                .Concat(TerminalTextLayout.WrapStyled(subtitle, Math.Max(1, layout.ComposerWidth)))
+                .Concat((setupHint is null ? TaskExamples : [setupHint, .. TaskExamples])
+                    .SelectMany(line => TerminalTextLayout.WrapStyled(Ansi.Muted(line), Math.Max(1, layout.ComposerWidth))));
             var row = layout.ContentTop;
             foreach (var line in lines)
             {
@@ -353,8 +362,9 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _lastOutcome = status ?? "Completed";
         if (_runStarted is { } start)
             _lastOutcome += $" · {FormatDuration(DateTimeOffset.Now - start)}";
-        _latestReply = response is null ? null : MarkdownConsoleRenderer.RenderToLines(response)
-            .Select(TerminalTextLayout.Plain).FirstOrDefault(line => !string.IsNullOrWhiteSpace(line));
+        _latestReply = !UsesFixedLayout || string.IsNullOrWhiteSpace(response) ? [] :
+            MarkdownConsoleRenderer.RenderTranscript(response.TrimEnd('\r', '\n'))
+                .SkipWhile(line => !line.IsRule && string.IsNullOrWhiteSpace(line.Display)).ToArray();
         _notice = error is not null ? "Run failed · /history for details" : status ?? "";
         if (Page == InteractivePage.History)
         {
@@ -422,7 +432,8 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _historyTextSelection = false;
         _notice = "";
         _runStarted = DateTimeOffset.Now;
-        _lastOutcome = _latestReply = null;
+        _lastOutcome = null;
+        _latestReply = [];
         _turnActivity = new MainRunActivity();
         _turnContext = ReadMainContext();
         _cancelling = _paintedCancelling = false;
@@ -581,32 +592,28 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         var width = layout.ContentWidth;
         var capacity = layout.ContentHeight;
         var status = _running ? _cancelling ? "Cancelling" : activity.Stage : _lastOutcome ?? "Completed";
-        var rows = new List<string>();
+        var context = new List<string>();
         if (capacity >= 5)
         {
-            rows.Add(Ansi.Accent("Agent / Session"));
-            rows.Add(Detail(_turnContext[0], width));
-            if (capacity >= 10) rows.Add(Detail(_turnContext[1], width));
+            context.Add(Ansi.Accent("Agent / Session"));
+            context.Add(Detail(_turnContext[0], width));
+            if (capacity >= 10) context.Add(Detail(_turnContext[1], width));
         }
-        rows.Add(Ansi.Bold(Ansi.Accent($"Activity · {ConsoleTheme.Summarize(CleanSummary(status), Math.Max(1, width - 11))}")));
+        var rows = new List<string>
+        {
+            Ansi.Bold(Ansi.Accent($"Activity · {ConsoleTheme.Summarize(CleanSummary(status), Math.Max(1, width - 11))}")),
+        };
         if (_runError.Count > 0) rows.Add(Detail("Error details: /history", width));
 
-        var preview = _latestReply ?? (_running || _lastOutcome?.StartsWith("Completed", StringComparison.Ordinal) == false
-            ? activity.Preview : "");
-        if (!string.IsNullOrWhiteSpace(preview) && rows.Count < capacity)
-        {
-            var label = _running ? "Live preview" : _latestReply is not null ? "Latest reply"
-                : status.StartsWith("Cancelled", StringComparison.Ordinal) ? "Cancelled preview · not saved" : "Preview · not saved";
-            var previewRows = preview.ReplaceLineEndings("\n").Split('\n')
-                .Where(line => !string.IsNullOrWhiteSpace(line))
-                .SelectMany(line => TerminalTextLayout.Wrap(CleanSummary(line), Math.Max(1, width - 2)));
-            var budget = Math.Min(3, Math.Max(1, (capacity - rows.Count) / 2));
-            rows.Add(Ansi.Muted(ConsoleTheme.Summarize(label, width)));
-            rows.AddRange(previewRows.TakeLast(budget).Select(line => Ansi.Muted("  " + line)));
-        }
-
-        var showActions = !_running && capacity - rows.Count >= 6;
-        var eventBudget = Math.Max(0, capacity - rows.Count - (showActions ? 2 : 0));
+        var preview = _running || _lastOutcome?.StartsWith("Completed", StringComparison.Ordinal) == false
+            ? activity.Preview : "";
+        var hasReply = _latestReply.Count > 0 || !string.IsNullOrWhiteSpace(preview);
+        var showCommands = !_running && width >= CompactCommands.Length
+            && capacity - rows.Count - context.Count >= (hasReply ? 8 : 6);
+        var footerRows = context.Count + (showCommands ? 2 : 0);
+        var available = Math.Max(0, capacity - rows.Count - footerRows);
+        // Leave a heading and space for the reply even when many events arrive.
+        var eventBudget = hasReply ? Math.Max(0, available - Math.Max(2, available / 2)) : available;
         var availableEvents = activity.Events.ToArray();
         if (eventBudget > 1 && activity.EventCount > Math.Min(availableEvents.Length, eventBudget))
         {
@@ -614,12 +621,46 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
             eventBudget--;
         }
         rows.AddRange(availableEvents.TakeLast(eventBudget).Select(line => Detail(line, width)));
-        if (showActions)
+
+        var replyCapacity = capacity - rows.Count - footerRows;
+        if (hasReply && replyCapacity > 0)
         {
-            rows.Add("");
-            rows.Add(Detail("/new  /session  /history", width));
+            var label = _latestReply.Count > 0 ? "Response" : _running ? "Live preview"
+                : status.StartsWith("Cancelled", StringComparison.Ordinal) ? "Cancelled preview · not saved" : "Preview · not saved";
+            var lines = _latestReply.Count > 0 ? _latestReply
+                : TerminalTextLayout.Plain(preview).TrimEnd().ReplaceLineEndings("\n").Split('\n')
+                    .Select(line => new HistoryLine(Ansi.Muted(line))).ToArray();
+            var body = lines.SelectMany(line => (line with { DisplayIndent = 2 }).Wrap(0, width)).Select(row => row.Display);
+            var budget = replyCapacity - 1;
+            // Keep the beginning of a final reply and the tail of a live preview.
+            var final = _latestReply.Count > 0;
+            var visible = (final ? body.Take(budget + 1) : body.TakeLast(budget + 1)).ToArray();
+            var clipped = visible.Length > budget || !final && activity.PreviewClipped;
+            if (replyCapacity >= 3 && visible.Length < budget)
+            {
+                rows.Add("");
+                budget--;
+            }
+            rows.Add(Ansi.Bold(Ansi.Accent(ReplyHeading(label, width, clipped))));
+            rows.AddRange(final ? visible.Take(budget) : visible.TakeLast(budget));
+        }
+
+        rows.AddRange(context);
+        if (showCommands)
+        {
+            rows.Add(Ansi.Accent(ConsoleTheme.Summarize("Commands · type in the Composer", width)));
+            rows.Add(Ansi.Muted(CompactCommands));
         }
         return rows.Take(capacity).ToArray();
+    }
+
+    private static string ReplyHeading(string label, int width, bool clipped)
+    {
+        if (!clipped) return TerminalTextLayout.TakeCells(label, width);
+        var hint = $"{TerminalGlyphs.Ellipsis} /history";
+        var labelWidth = width - TerminalTextLayout.Measure(hint) - 2;
+        return labelWidth >= 5 ? TerminalTextLayout.TakeCells(label, labelWidth).TrimEnd() + "  " + hint
+            : TerminalTextLayout.Measure(hint) <= width ? hint : TerminalTextLayout.TakeCells(TerminalGlyphs.Ellipsis, width);
     }
 
     private IReadOnlyList<string> ReadMainContext()
@@ -665,16 +706,19 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         var session = NewChatSummary();
         Console.WriteLine(ConsoleTheme.Header("New Chat", "Ready", ConsoleTheme.ContentWidth(), mode: mode));
         foreach (var line in RenderDashboardLines(status, session,
-            InteractiveScreen.IsAlternateScreenActive ? "alternate" : "inline", ConsoleTheme.ContentWidth()))
+            InteractiveScreen.IsAlternateScreenActive ? "alternate" : "inline", ConsoleTheme.ContentWidth(), ModelSetupHint(status)))
             Console.WriteLine(line);
     }
 
     internal static IReadOnlyList<string> RenderDashboardLines(
-        AuximRuntimeStatus status, AuximRuntimeSession session, string mode, int width)
+        AuximRuntimeStatus status, AuximRuntimeSession session, string mode, int width, string? setupHint = null)
     {
         var lines = new List<string> { "" };
         lines.AddRange(ConsoleTheme.HeadingLines("Welcome to Auxim.", null, width));
         lines.AddRange(ConsoleTheme.FooterLines(width, "An agent for your workspace."));
+        foreach (var example in TaskExamples)
+            lines.AddRange(ConsoleTheme.ConversationRow("  " + example, width));
+        if (setupHint is not null) lines.AddRange(ConsoleTheme.FooterLines(width, setupHint));
         lines.Add("");
         lines.AddRange(TerminalTextLayout.WrapStyled(
             Ansi.Accent("/history") + Ansi.Muted(" conversation   ") + Ansi.Accent("/model")
@@ -898,12 +942,10 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
             .Append(turns[^1] with { Assistant = new AgentMessage("assistant", response) })
             .ToArray();
 
-        _mainResult = RenderTurnsToLines(turns.TakeLast(1));
-        _latestReply = MarkdownConsoleRenderer.RenderToLines(response).Select(TerminalTextLayout.Plain)
-            .FirstOrDefault(line => !string.IsNullOrWhiteSpace(line));
         _mainSessionId = _runtime.GetStatus().CurrentSessionId;
         if (Page != InteractivePage.History) ShowMain();
-        foreach (var line in _mainResult) Console.WriteLine(line);
+        foreach (var line in LayoutTranscript(RenderTurnsToLines(turns.TakeLast(1)), ConsoleTheme.ContentWidth()))
+            Console.WriteLine(line);
     }
 
     private void OpenTranscript(string title, IReadOnlyList<string> lines, bool startAtBottom, Action? redrawPrompt = null, InteractivePage page = InteractivePage.History, int initialOffset = 0, bool focusRunError = false)
@@ -1116,8 +1158,8 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         var id = _runtime.GetStatus().CurrentSessionId;
         if (_mainSessionId == id) return;
         _mainSessionId = id;
-        _mainResult = [];
-        _lastOutcome = _latestReply = null;
+        _lastOutcome = null;
+        _latestReply = [];
         _incompletePreview = [];
         _runError = [];
         _turnActivity = null;
@@ -1125,40 +1167,92 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         _runStarted = null;
     }
 
-    internal IReadOnlyList<string> MainLines()
+    private string? ModelSetupHint(AuximRuntimeStatus status)
+    {
+        var provider = status.ModelProvider;
+        var model = status.ModelName;
+        // Legacy may load overrides on its first turn. Avoid importing the
+        // file into the process or guessing what it contains from the UI.
+        var hasEnvironmentFile = mode == CliExecutionMode.Legacy
+            && File.Exists(Path.Combine(status.HomeDirectory, ".env"));
+        if (mode == CliExecutionMode.Legacy)
+        {
+            var providerOverride = Environment.GetEnvironmentVariable("AUXIM_PROVIDER");
+            if (providerOverride is null && hasEnvironmentFile) return null;
+            if (!string.IsNullOrWhiteSpace(providerOverride)) provider = providerOverride;
+        }
+        if (string.Equals(provider, "local", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(provider, "placeholder", StringComparison.OrdinalIgnoreCase))
+            return "Local echo: run /model set.";
+        if (mode == CliExecutionMode.Legacy)
+        {
+            var modelOverride = Environment.GetEnvironmentVariable("AUXIM_MODEL");
+            if (modelOverride is null && hasEnvironmentFile) return null;
+            if (!string.IsNullOrWhiteSpace(modelOverride)) model = modelOverride;
+        }
+        return string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(model)
+            || string.Equals(model, "placeholder", StringComparison.OrdinalIgnoreCase)
+            ? "Set a model with /model set." : null;
+    }
+
+    internal IReadOnlyList<string> MainLines(int? columns = null, int capacity = int.MaxValue)
     {
         var status = _runtime.GetStatus();
         var session = CurrentSession();
-        var width = ConsoleTheme.ContentWidth();
-        string Detail(string text) => Ansi.Muted("  " + ConsoleTheme.Summarize(
-            string.Join(" ", TerminalTextLayout.Plain(text).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), Math.Max(1, width - 2)));
-        var lines = new List<string>
+        var width = columns ?? ConsoleTheme.ContentWidth();
+        var spacious = capacity >= 15;
+        var idle = _turnActivity is null;
+        var details = new List<string> { Ansi.Bold(Ansi.Accent("Agent / Session")) };
+        if (capacity >= 5)
+            details.Add(Detail(session is null ? "No active session."
+                : $"Session  {session.Title} / {session.Messages.Count} messages", width));
+        if (capacity >= 8) details.Add(Detail($"Model config  {status.ModelProvider}/{status.ModelName}", width));
+        if (spacious && width >= 60)
+            details.Add(Detail(mode == CliExecutionMode.Context ? "Workspace  Host VAFS mapping per turn" : "Workspace  " + status.Workspace, width));
+        if (idle && ModelSetupHint(status) is { } setupHint)
+            details.AddRange(ConsoleTheme.ConversationRow(Ansi.Muted("  " + setupHint), width));
+
+        var commands = new List<string>();
+        if (spacious)
         {
-            Ansi.Bold(Ansi.Accent("Agent / Session")),
-            Detail($"Model config  {status.ModelProvider}/{status.ModelName}"),
-            Detail(session is null ? "No active session. Start with /new or send a message."
-                : $"Session  {session.Title} / {session.Messages.Count} messages"),
-        };
-        if (width >= 60)
-            lines.Add(Detail(mode == CliExecutionMode.Context ? "Workspace  Host VAFS mapping per turn" : "Workspace  " + status.Workspace));
-        lines.Add("");
-        lines.Add(Ansi.Bold(Ansi.Accent("Quick actions")));
-        lines.Add("  " + Ansi.Accent("/new") + Ansi.Muted("      New chat"));
-        lines.Add("  " + Ansi.Accent("/session") + Ansi.Muted("  Saved sessions"));
-        lines.Add("  " + Ansi.Accent("/history") + Ansi.Muted("  Current messages"));
-        lines.Add("");
-        lines.Add(Ansi.Bold(Ansi.Accent("Recent activity")));
-        lines.Add(Detail(_running ? "Running" : _lastOutcome ?? "No activity in this CLI session."));
-        if (_runError.Count > 0) lines.Add(Detail("Error details: /history"));
-        foreach (var activity in _turnActivity?.Events ?? []) lines.Add(Detail(activity));
-        if (_latestReply is not null && UsesFixedLayout) lines.Add(Detail("Latest reply  " + _latestReply));
+            commands.Add(Ansi.Bold(Ansi.Accent("Commands")));
+            commands.Add(Detail("Type in the Composer.", width));
+        }
+        else commands.Add(Ansi.Accent(ConsoleTheme.Summarize("Commands · type in Composer", width)));
+        if ((!spacious || width < 32) && width >= CompactCommands.Length)
+            commands.Add(Ansi.Muted(CompactCommands));
+        else
+        {
+            commands.Add("  " + Ansi.Accent("/new") + Ansi.Muted("      New chat"));
+            commands.Add("  " + Ansi.Accent("/session") + Ansi.Muted("  Saved sessions"));
+            commands.Add("  " + Ansi.Accent("/history") + Ansi.Muted("  Current messages"));
+        }
+
+        var lines = new List<string>();
+        if (idle)
+        {
+            lines.Add(Ansi.Bold(Ansi.Text(width >= 32 ? "Describe a task in the Composer." : "Describe a task.")));
+            var exampleBudget = Math.Max(0, capacity - lines.Count - details.Count - commands.Count - (spacious ? 2 : 0));
+            lines.AddRange(TaskExamples.Take(exampleBudget).Select(example => Detail(example, width)));
+        }
+        else
+        {
+            lines.Add(Ansi.Bold(Ansi.Accent("Activity")));
+            if (_lastOutcome is { } outcome) lines.Add(Detail(outcome, width));
+            if (_runError.Count > 0) lines.Add(Detail("Error details: /history", width));
+            foreach (var activity in _turnActivity!.Events) lines.Add(Detail(activity, width));
+        }
         if (_incompletePreview.Count > 0)
         {
             var excerpt = _incompletePreview.Where(line => !string.IsNullOrWhiteSpace(line)
                 && !line.Contains("Assistant  streaming", StringComparison.OrdinalIgnoreCase)).TakeLast(6);
-            lines.InsertRange(0, new[] { Ansi.Warning(_runError.Count > 0 ? IncompleteHistoryLabel : "Cancelled preview · not saved") }
-                .Concat(excerpt.Select(TerminalTextLayout.Plain)).Concat(new[] { "" }));
+            lines.Add(Ansi.Warning(_runError.Count > 0 ? IncompleteHistoryLabel : "Cancelled preview · not saved"));
+            lines.AddRange(excerpt.Select(TerminalTextLayout.Plain));
         }
+        if (spacious) lines.Add("");
+        lines.AddRange(details);
+        if (spacious) lines.Add("");
+        lines.AddRange(commands);
         return lines;
     }
 
@@ -1254,7 +1348,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
         var row = pointer.Y - layout.ContentTop;
         if (row < 0 || row >= _paintedRows.Count || pointer.X < 1 || pointer.X > layout.ContentWidth) return null;
         var line = TerminalTextLayout.Plain(_paintedRows[row]).TrimEnd();
-        if (line is not ("  /new      New chat" or "  /session  Saved sessions" or "  /history  Current messages" or "  /new /session /history"))
+        if (line is not ("  /new      New chat" or "  /session  Saved sessions" or "  /history  Current messages" or CompactCommands))
             return null;
         foreach (var command in new[] { "/new", "/session", "/history" })
         {
@@ -1410,7 +1504,9 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     }
 
     internal static IReadOnlyList<string> LayoutTranscript(IReadOnlyList<string> logicalLines, int width) =>
-        logicalLines.SelectMany(line => ConsoleTheme.ConversationRow(line, width)).ToArray();
+        logicalLines is HistoryDocument document
+            ? document.Lines.SelectMany(line => line.Wrap(0, width)).Select(row => row.Display).ToArray()
+            : logicalLines.SelectMany(line => ConsoleTheme.ConversationRow(line, width)).ToArray();
 
     internal static (int BodyHeight, IReadOnlyList<string> Hints, bool ShowCounter) HistoryLayout(int width, int height, int total)
     {
@@ -1425,7 +1521,9 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
     }
 
     private static IReadOnlyList<string> BuildTranscriptFrame(string title, IReadOnlyList<string> lines) =>
-        new[] { Ansi.Bold(title), "" }.Concat(lines).ToArray();
+        lines is HistoryDocument document
+            ? new HistoryDocument([new(Ansi.Bold(title), Decoration: true), new(""), .. document.Lines])
+            : new[] { Ansi.Bold(title), "" }.Concat(lines).ToArray();
 
     private static int WindowHeight()
     {
@@ -1479,7 +1577,7 @@ internal sealed partial class InteractiveView(IAuximRuntime runtime, DateTimeOff
             : "drag to select; click Copy or press Ctrl+C with a selection");
         ConsoleTheme.Pair("PageUp/PageDown", "scroll history without leaving the prompt");
         ConsoleTheme.Pair("Up/Down", "move input cursor vertically; navigate History or Sessions when open");
-        ConsoleTheme.Pair("Quick actions", "click to fill Composer; Enter runs the command");
+        ConsoleTheme.Pair("Commands", "type in the Composer or click a command on Main; Enter runs it");
         ConsoleTheme.Pair("Tab", "complete; arrows select, Tab or click inserts");
         ConsoleTheme.Pair("F3 (result)", "expand or shrink the result panel");
         ConsoleTheme.Pair("Ctrl+P/Ctrl+N", "browse input history");

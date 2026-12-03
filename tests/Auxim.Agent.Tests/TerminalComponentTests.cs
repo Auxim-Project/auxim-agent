@@ -36,10 +36,10 @@ public sealed class TerminalComponentTests
             : "|" + new string('-', layout.ComposerInnerWidth) + "|";
         Assert.Equal(divider, Assert.Single(rows, r => r.Row == layout.SeparatorRow).Text);
         var input = rows.Last(r => r.Row == layout.InputRow).Text;
-        Assert.StartsWith(unicode ? "│  ›  Message Auxim..." : "|  >  Message Auxim...", input, StringComparison.Ordinal);
+        Assert.StartsWith(unicode ? "│  ›  Ask a question or describe a task..." : "|  >  Ask a question or describe a task...", input, StringComparison.Ordinal);
         Assert.EndsWith(unicode ? "│" : "|", input, StringComparison.Ordinal);
         Assert.Equal(' ', input[layout.InputStartColumn - layout.ComposerLeft]);
-        Assert.Equal('M', input[layout.InputStartColumn - layout.ComposerLeft + 1]);
+        Assert.Equal('A', input[layout.InputStartColumn - layout.ComposerLeft + 1]);
         Assert.DoesNotContain("\u001b[2J", output.ToString());
         Assert.DoesNotContain("\u001b[2K", output.ToString());
     }

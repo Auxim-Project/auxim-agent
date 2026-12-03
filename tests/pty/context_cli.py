@@ -161,7 +161,7 @@ def run(root, width, inline):
                     for line in log.read_text().splitlines() if "kind=" + kind in line] if log.exists() else []
 
         try:
-            output("auxim > " if inline else "Message Auxim")
+            output("auxim > " if inline else "Ask a question")
             output("Context")
             submit("/status", "execution")
             submit("/tools", "Global tool inventory")

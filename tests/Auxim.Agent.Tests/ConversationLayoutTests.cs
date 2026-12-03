@@ -28,6 +28,31 @@ public sealed class ConversationLayoutTests
     }
 
     [Theory]
+    [InlineData(12, "---")]
+    [InlineData(32, "***")]
+    [InlineData(79, "___")]
+    public void HistoryFitsMarkdownRuleOnOneUnselectableRow(int width, string markdownRule)
+    {
+        var document = InteractiveView.RenderTurnsToLines([
+            new SessionTurn(1, new AgentMessage("user", "question"),
+                new AgentMessage("assistant", $"before\n{markdownRule}\nafter\n```text\n---\n```")),
+        ]);
+        var rule = Assert.Single(document.Lines, line => line.IsRule);
+        var row = Assert.Single(rule.Wrap(0, width));
+        var expected = "  " + new string('-', width - 2);
+        Assert.Equal(expected, TerminalTextLayout.Plain(row.Display));
+        Assert.Null(rule.Text);
+        Assert.Empty(row.Cells);
+
+        var rows = InteractiveView.LayoutTranscript(document, width).Select(TerminalTextLayout.Plain).ToArray();
+        var index = Array.IndexOf(rows, expected);
+        Assert.True(index > 0);
+        Assert.Equal(["  before", expected, "  after"], rows[(index - 1)..(index + 2)]);
+        Assert.Contains(document.Lines, line => line.Text == "---"); // Literal code remains selectable.
+        AssertRowsFit(rows, width);
+    }
+
+    [Theory]
     [InlineData(16)]
     [InlineData(24)]
     [InlineData(40)]

@@ -84,7 +84,12 @@ def run(home):
 
     exited = False
     try:
-        wait(lambda: contains("Message Auxim...") and b"\x1b[?2004h" in data)
+        wait(lambda: contains("Ask a question") and b"\x1b[?2004h" in data)
+        rows = "\n".join(grid())
+        assert rows.index("Describe a task") < rows.index("Agent / Session") < rows.index("Commands")
+        assert all(example in rows for example in ("Explain recursion.", "Draft a reply.", "Summarize pasted notes."))
+        assert "Local echo: run /model set." in rows and "Type in the Composer." in rows
+        assert "Recent activity" not in rows
         # Reports behind Esc (including a fragmented one) must not
         # reopen History. Fresh reports still navigate in both directions.
         up, down = "\x1b[<64;2;2M", "\x1b[<65;2;2M"
@@ -180,7 +185,7 @@ def run(home):
         send("\x1bOR")
         wait(lambda: contains("F3 shrink"))
         send("\x1b")
-        wait(lambda: not contains("F3 shrink") and contains("Quick actions"))
+        wait(lambda: not contains("F3 shrink") and contains("Commands"))
         assert current() == "second-id"
         send("/session\r")
         wait(lambda: contains("AUXIM / Sessions"))

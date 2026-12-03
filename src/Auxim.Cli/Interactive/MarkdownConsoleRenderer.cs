@@ -2,9 +2,6 @@ namespace Auxim.Cli.Interactive;
 
 internal static class MarkdownConsoleRenderer
 {
-    public static IReadOnlyList<string> RenderToLines(string markdown) =>
-        RenderTranscript(markdown).Select(line => line.Display).ToArray();
-
     internal static IReadOnlyList<HistoryLine> RenderTranscript(string markdown)
     {
         // Model echoes and saved messages may contain literal pasted controls.
@@ -51,7 +48,7 @@ internal static class MarkdownConsoleRenderer
 
         if (trimmed is "---" or "***" or "___")
         {
-            return [new(ConsoleTheme.RuleText(), Decoration: true)];
+            return [new("", Decoration: true, IsRule: true)];
         }
 
         if (trimmed.StartsWith("#", StringComparison.Ordinal))

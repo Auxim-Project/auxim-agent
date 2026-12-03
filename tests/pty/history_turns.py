@@ -1,4 +1,4 @@
-"""Exercise History submissions and selectable HTTP errors via the released Kernel."""
+"""Exercise reply previews, History submissions and selectable HTTP errors."""
 import base64
 import fcntl
 import http.server
@@ -23,7 +23,8 @@ ECHOED_KEY = "fixture-echoed-key"
 ERROR_END = "末尾🙂 final-error-line"
 ERROR_BODY = (f"Payment required\nAuthorization: Bearer {ECHOED_KEY}\nEcho {KEY}\n"
               + "provider 中文🙂 detail-" * 40 + "\n" + ERROR_END)
-TURN_REPLY = "saved-history-answer\n\n```text\nselectable-code\n```"
+TURN_REPLY = "saved-history-answer\n---\n```text\nselectable-code\n```"
+LONG_REPLY = "\n".join(f"preview detail {index:02} 中文" for index in range(40))
 
 
 def run(root, context, width, inline):
@@ -57,7 +58,9 @@ def run(root, context, width, inline):
                     self.wfile.flush()
 
                 if prompt == "seed-turn":
-                    delta({"content": "seed-answer"})
+                    delta({"content": "seed-answer\n**seed-second**"})
+                elif prompt == "preview-turn":
+                    delta({"content": LONG_REPLY})
                 elif prompt == "history-turn" and messages[-1]["role"] == "user":
                     delta({"content": "history-live"})
                     assert allow_tool.wait(12)
@@ -139,13 +142,24 @@ def run(root, context, width, inline):
                 return []
 
         try:
-            output("auxim > " if inline else "Message Auxim")
+            output("auxim > " if inline else "Ask a question")
             output("\x1b[?2004h")
+            if not inline:
+                welcome = "\n".join(grid())
+                assert all(example in welcome for example in ("Explain recursion.", "Draft a reply.", "Summarize pasted notes."))
+                assert "Local echo" not in welcome and "/model set" not in welcome
+            start = len(data)
             send("seed-turn\r")
             output("seed-answer")
             wait_for(lambda: len(saved()) == 2)
             if not inline:
-                wait_for(lambda: "Ready" in grid()[0])
+                output("done in", start)
+                rows = grid()
+                assert "Ready" in rows[0]
+                heading = next(i for i, line in enumerate(rows) if "Response" in line)
+                assert "Activity · Completed" in "\n".join(rows[:heading])
+                assert not any("Describe a task" in line or "Explain recursion" in line for line in rows)
+                assert rows[heading:heading + 3] == ["Response", "  seed-answer", "  seed-second"]
             start = len(data)
             send("/history\r")
             output("Conversation History", start)
@@ -166,9 +180,14 @@ def run(root, context, width, inline):
             wait_for(lambda: len(saved()) == 4)
             assert saved()[-1]["content"] == TURN_REPLY
             if not inline:
-                wait_for(lambda: "Ready" in grid()[0])
+                wait_for(lambda: "Ready" in grid()[0] and any("selectable-code" in row for row in grid()))
                 history()
-                assert any("selectable-code" in row for row in grid())
+                rows = grid()
+                answer = next(i for i, line in enumerate(rows) if "saved-history-answer" in line)
+                assert rows[answer + 1] == "  " + "-" * (width - 3)
+                assert "[code]" in rows[answer + 2] and "selectable-code" in rows[answer + 3]
+            else:
+                output("\r\n  " + "-" * (width - 3) + "\r\n  [code]", start)
             assert b"AUXIM / Main" not in data[start:]
 
             start = len(data)
@@ -214,6 +233,19 @@ def run(root, context, width, inline):
             start = len(data)
             send("\x1b")
             output("AUXIM / Main", start)
+            if not inline:
+                start = len(data)
+                send("preview-turn\r")
+                wait_for(lambda: len(saved()) == 6)
+                output("done in", start)
+                rows = grid()
+                assert "Ready" in rows[0]
+                heading = next(i for i, line in enumerate(rows) if "Response" in line)
+                assert rows[heading] == "Response  … /history"
+                assert "Activity · Completed" in "\n".join(rows[:heading])
+                assert "preview detail 00" in rows[heading + 1] and "preview detail 01" in rows[heading + 2]
+                assert not any("preview detail 39" in line for line in rows)
+                assert saved()[-1]["content"] == LONG_REPLY
             send("/exit\r")
             exit_code = None
 

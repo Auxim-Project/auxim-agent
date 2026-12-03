@@ -6,13 +6,18 @@ internal readonly record struct HistoryPosition(int Line, int Index) : IComparab
         ? Index.CompareTo(other.Index) : Line.CompareTo(other.Line);
 }
 
-internal sealed record HistoryLine(string Display, int Prefix = 0, bool Decoration = false, int DisplayIndent = 0)
+internal sealed record HistoryLine(string Display, int Prefix = 0, bool Decoration = false, int DisplayIndent = 0, bool IsRule = false)
 {
     public string? Text => Decoration ? null : TerminalTextLayout.Plain(Display)[Prefix..];
 
     public IReadOnlyList<HistoryRow> Wrap(int line, int width, bool styled = true)
     {
         var indent = width > 2 ? DisplayIndent : 0;
+        if (IsRule)
+        {
+            var rule = new string(' ', indent) + ConsoleTheme.RuleText(width - indent);
+            return [new(line, styled ? rule : TerminalTextLayout.Plain(rule), [])];
+        }
         var spans = new List<List<HistoryCell>>();
         var rows = TerminalTextLayout.WrapTranscript(Display, width - indent, (row, column, cells, from, to) =>
         {

@@ -15,7 +15,7 @@ class Cli:
   if mode=='no-color':env['NO_COLOR']='1'
   if extra_env:env.update(extra_env)
   self.p=subprocess.Popen(['dotnet',str(cli)],stdin=self.s,stdout=self.s,stderr=self.s,env=env,start_new_session=True,cwd=repo)
-  self.wait('auxim' if mode in ('inline','dumb') else 'Message Auxim...');self.drain(.3)
+  self.wait('auxim' if mode in ('inline','dumb') else 'Ask a question');self.drain(.3)
  def drain(self,t=.15):
   end=time.monotonic()+t
   while time.monotonic()<end:

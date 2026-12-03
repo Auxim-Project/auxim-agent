@@ -8,6 +8,7 @@ internal static class ConsoleTheme
     public static int ContentWidth() => Console.IsOutputRedirected ? 80 : ReadableWidth(LineEditor.TerminalWidth() - 1);
 
     public static string ComposerPrompt(int columns) => columns >= 12 ? TerminalGlyphs.UnicodeEnabled ? "  › " : "  > " : columns >= 4 ? "> " : "";
+    public const string ComposerPlaceholder = "Ask a question or describe a task...";
     public static string IdleHint => "/ Commands   Enter Send";
     public static string ComposerHint(ScreenLayout layout, bool history)
     {
@@ -254,13 +255,10 @@ internal static class ConsoleTheme
 
     public static void Rule()
     {
-        Console.WriteLine(RuleText());
+        Console.WriteLine(RuleText(ConsoleWidth()));
     }
 
-    public static string RuleText()
-    {
-        return Ansi.Muted(new string('-', Math.Min(ConsoleWidth(), MaxWidth)));
-    }
+    public static string RuleText(int width) => Ansi.Muted(new string('-', ReadableWidth(width)));
 
     public static string Badge(string text)
     {

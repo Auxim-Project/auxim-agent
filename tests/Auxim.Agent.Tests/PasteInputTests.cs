@@ -106,7 +106,8 @@ public sealed class PasteInputTests
     [Fact]
     public void FormalMarkdownCannotExecuteEchoedPasteControls()
     {
-        var rendered = string.Join('\n', MarkdownConsoleRenderer.RenderToLines("text\u001b[2Jend\u001b]0;title\a"));
+        var rendered = string.Join('\n', MarkdownConsoleRenderer
+            .RenderTranscript("text\u001b[2Jend\u001b]0;title\a").Select(line => line.Display));
         Assert.DoesNotContain("\u001b[2J", rendered, StringComparison.Ordinal);
         Assert.DoesNotContain("\u001b]", rendered, StringComparison.Ordinal);
         Assert.DoesNotContain('\a', rendered);
