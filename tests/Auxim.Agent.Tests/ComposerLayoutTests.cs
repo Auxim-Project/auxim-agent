@@ -26,7 +26,7 @@ public sealed class ComposerLayoutTests
         using var writer = new StringWriter();
         ConsoleTheme.WriteComposer(writer, layout, false, ConsoleTheme.IdleHint);
         var frame = TerminalFrame.WithoutStyles(writer.ToString());
-        Assert.Contains("Message Auxim...", frame);
+        Assert.Contains("Ask a question or describe a task...", frame);
         Assert.Contains("/ Commands", frame);
         Assert.Contains("Enter Send", frame);
         var line = new string(unicode ? '─' : '-', 73);
@@ -73,15 +73,15 @@ public sealed class ComposerLayoutTests
         var original = row.Text;
         using var writer = new StringWriter();
         row.Write(writer, layout, placeholder: true);
-        Assert.Contains(expectedPrompt + " Message Auxim...", TerminalFrame.WithoutStyles(writer.ToString()));
+        Assert.Contains(expectedPrompt + " Ask a question or describe a task...", TerminalFrame.WithoutStyles(writer.ToString()));
         Assert.Equal(original, row.Text);
-        Assert.DoesNotContain("Message", row.Text);
+        Assert.DoesNotContain("Ask", row.Text);
         Assert.Equal(4, row.CursorColumn);
         Assert.EndsWith("\u001b[21;8H", writer.ToString(), StringComparison.Ordinal);
         writer.GetStringBuilder().Clear();
         InputRow.Create(ConsoleTheme.ComposerPrompt(layout.ComposerWidth), "Test", 4, layout.InputColumns).Write(writer, layout);
         Assert.Contains(expectedPrompt + "Test", TerminalFrame.WithoutStyles(writer.ToString()));
-        Assert.DoesNotContain("Message Auxim", writer.ToString());
+        Assert.DoesNotContain("Ask a question", writer.ToString());
         Assert.EndsWith("\u001b[21;12H", writer.ToString(), StringComparison.Ordinal);
     }
 
@@ -93,7 +93,7 @@ public sealed class ComposerLayoutTests
         ConsoleTheme.WriteComposer(writer, layout, true, ConsoleTheme.RunningHint);
         Assert.Contains("Working...", writer.ToString());
         Assert.Contains("Ctrl+C cancel", writer.ToString());
-        Assert.DoesNotContain("Message Auxim", writer.ToString());
+        Assert.DoesNotContain("Ask a question", writer.ToString());
         Assert.EndsWith("\u001b[21;8H", writer.ToString(), StringComparison.Ordinal);
         AssertAllErasesInsideComposer(writer.ToString(), layout);
     }

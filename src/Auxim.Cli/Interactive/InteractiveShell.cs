@@ -9,10 +9,10 @@ internal static class InteractiveShell
     private static InteractiveView _view = null!;
     private static IAuximRuntime _runtime = null!;
 
-    public static async Task<int> RunAsync(IAuximRuntime runtime)
+    public static async Task<int> RunAsync(IAuximRuntime runtime, CliExecutionMode mode)
     {
         _runtime = runtime;
-        _view = new InteractiveView(runtime, StartedAt);
+        _view = new InteractiveView(runtime, StartedAt, mode: mode);
         using var interrupts = InteractiveInterrupt.Enter();
         using var screen = InteractiveScreen.Enter();
         try
@@ -20,7 +20,7 @@ internal static class InteractiveShell
             var history = InteractiveHistory.Load(runtime);
             var editor = new LineEditor(
                 history.Entries,
-                InteractiveCommandCatalog.Complete,
+                input => InteractiveCommandCatalog.Complete(input, mode),
                 _view.ScrollTranscript,
                 _view.PrepareInputLayout,
                 () => _view.Page == InteractivePage.NewChat,
@@ -51,6 +51,14 @@ internal static class InteractiveShell
                     continue;
                 }
 
+                var parts = submission.Kind == InputSubmissionKind.CliCommand
+                    ? InteractiveCommandParser.Tokenize(input[1..]) : [];
+                if (InteractiveCommandCatalog.DisabledReason(mode, submission.Kind, parts) is { } disabled)
+                {
+                    _view.ShowCommandResult("Context", new(1, [disabled]));
+                    continue;
+                }
+
                 if (submission.Kind == InputSubmissionKind.HostCommand)
                 {
                     history.Add(submission);
@@ -67,7 +75,6 @@ internal static class InteractiveShell
                 if (submission.Kind == InputSubmissionKind.CliCommand)
                 {
                     history.Add(submission);
-                    var parts = InteractiveCommandParser.Tokenize(input[1..]);
                     var presentation = InteractiveCommandResult.Classify(parts);
                     var exitCode = 0;
                     try
@@ -75,7 +82,7 @@ internal static class InteractiveShell
                         if (presentation == CommandPresentation.Result)
                         {
                             // These branches complete synchronously: no input, tools or approval.
-                            var result = InteractiveCommandResult.Capture(() => RunSlashCommandAsync(parts).GetAwaiter().GetResult());
+                            var result = InteractiveCommandResult.Capture(() => RunSlashCommandAsync(parts, mode).GetAwaiter().GetResult());
                             ApplySessionTransition(parts, result.ExitCode);
                             _view.ShowCommandResult(parts.FirstOrDefault() ?? "command", result);
                             exitCode = result.ExitCode;
@@ -84,8 +91,8 @@ internal static class InteractiveShell
                             && parts[1] == "run")
                             exitCode = await RunDirectToolAsync(parts.Skip(1).ToArray(), interrupts);
                         else if (presentation == CommandPresentation.Foreground)
-                            exitCode = await RunForegroundAsync(() => RunSlashCommandAsync(parts));
-                        else exitCode = await RunSlashCommandAsync(parts);
+                            exitCode = await RunForegroundAsync(() => RunSlashCommandAsync(parts, mode));
+                        else exitCode = await RunSlashCommandAsync(parts, mode);
                     }
                     catch (ConfigurationPromptCancelledException)
                     {
@@ -125,14 +132,10 @@ internal static class InteractiveShell
                     _view.PrintTurnHeader("assistant", $"thinking  {started:HH:mm:ss}");
                     var runner = new ChatRunner(
                         _runtime,
-                        new DelegateRuntimeEventSink(preview.PublishAsync), _view);
-                    var result = await interrupts.AwaitTurnAsync(runner.RunAsync(input, turn.Token), _view.MarkCancelling,
-                        _view.UsesFixedLayout ? preview.NavigateAsync : null);
-                    turn.Token.ThrowIfCancellationRequested();
-                    await preview.FinishAsync();
-                    _view.EndRun(response: result.FinalResponse);
-                    _view.AppendAssistantResponse(result.FinalResponse);
-                    _view.PrintTurnFooter(started, preview.ToolEventCount);
+                        new DelegateRuntimeEventSink(preview.PublishAsync), _view, mode);
+                    await FinishChatTurnAsync(
+                        interrupts.AwaitTurnAsync(runner.RunAsync(input, turn.Token), _view.MarkCancelling,
+                            _view.UsesFixedLayout ? preview.NavigateAsync : null), preview, _view, started);
                 }
                 catch (OperationCanceledException)
                 {
@@ -152,13 +155,7 @@ internal static class InteractiveShell
                 {
                     await preview.FinishAsync("failed");
                     _view.RetainIncompletePreview(preview.IncompleteLines);
-                    _view.EndRun($"Error: {exception.Message}");
-                    if (!_view.UsesFixedLayout)
-                    {
-                        Console.WriteLine();
-                        Console.WriteLine(Ansi.Error($"Error: {exception.Message}"));
-                        Console.WriteLine();
-                    }
+                    _view.EndRun(status: "Run failed", error: exception.Message);
                 }
                 finally
                 {
@@ -170,6 +167,17 @@ internal static class InteractiveShell
         {
             interrupts.EndTurn();
         }
+    }
+
+    internal static async Task FinishChatTurnAsync(
+        Task<AuximChatResult> operation, StreamingPreview preview, InteractiveView view, DateTimeOffset started)
+    {
+        // A successful Runtime result is authoritative even if cancellation reached the CLI after the commit.
+        var result = await operation;
+        await preview.FinishAsync();
+        view.EndRun(response: result.FinalResponse);
+        view.AppendAssistantResponse(result.FinalResponse);
+        view.PrintTurnFooter(started, preview.ToolEventCount);
     }
 
     private const int ExitRequested = 42;
@@ -251,7 +259,7 @@ internal static class InteractiveShell
         finally { _view.RestoreLayout(); }
     }
 
-    private static async Task<int> RunSlashCommandAsync(IReadOnlyList<string> parts)
+    private static async Task<int> RunSlashCommandAsync(IReadOnlyList<string> parts, CliExecutionMode mode)
     {
         if (parts.Count == 0)
         {
@@ -261,7 +269,7 @@ internal static class InteractiveShell
         var command = parts[0].ToLowerInvariant();
         var args = parts.Skip(1).ToArray();
         if (args is ["help" or "--help" or "-h"]
-            && InteractiveCommandCatalog.Find("/" + command) is { Subcommands: { } subcommands } help)
+            && InteractiveCommandCatalog.Find("/" + command, mode) is { Subcommands: { } subcommands } help)
         {
             Console.WriteLine($"/{command} — {help.Description}");
             if (command == "session")
@@ -332,14 +340,29 @@ internal static class InteractiveShell
                 Console.Error.WriteLine("Usage: /session [clear|help]. Use /new to start a new chat.");
                 return 1;
             case "tools":
-                return await CommandHandlers.HandleTool(["list"], _runtime);
             case "tool":
-                return await CommandHandlers.HandleTool(args, _runtime);
+                if (mode == CliExecutionMode.Context)
+                {
+                    if (command == "tool" && args is not ([] or ["list"]))
+                    {
+                        Console.Error.WriteLine("Usage: /tool list");
+                        return 1;
+                    }
+                    Console.WriteLine("Global tool inventory. Context turns use the Kernel-bound catalog.");
+                    Console.WriteLine("Default Context tools: file.read, file.write, file.patch, file.list, file.search.");
+                }
+                return await CommandHandlers.HandleTool(command == "tools" ? ["list"] : args, _runtime);
             case "approval":
+                if (mode == CliExecutionMode.Context)
+                    Console.WriteLine("Saved approvals apply to Legacy execution only.");
                 return CommandHandlers.HandleApproval(args, _runtime);
             case "sandbox":
+                if (mode == CliExecutionMode.Context && args is ([] or ["show"]))
+                    Console.WriteLine("Host VAFS settings. The shared Temp below is for Legacy; Context has a private /tmp per turn.");
                 return CommandHandlers.HandleSandbox(args, _runtime);
             case "doctor":
+                if (mode == CliExecutionMode.Context)
+                    Console.WriteLine("Host diagnostics. Tool totals are global; Context turns use the Kernel-bound catalog.");
                 return CommandHandlers.HandleDoctor(_runtime);
             case "clear":
             case "redraw":

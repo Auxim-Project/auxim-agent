@@ -1,7 +1,8 @@
 namespace Auxim.Cli.Interactive;
 
 // Used only while the approval reader owns the foreground.
-internal sealed class ApprovalPanel(InteractiveView view, IReadOnlyList<string> details)
+internal sealed class ApprovalPanel(InteractiveView view, IReadOnlyList<string> details,
+    IReadOnlyList<(int Number, string Label)> options)
 {
     private readonly TranscriptViewport _viewport = new();
     private ScreenLayout? _layout;
@@ -29,7 +30,7 @@ internal sealed class ApprovalPanel(InteractiveView view, IReadOnlyList<string> 
         var layoutChanged = layout != _layout;
         if (layoutChanged)
         {
-            _pageHeight = layout.ContentHeight - 8;
+            _pageHeight = layout.ContentHeight - (5 + options.Count);
             _viewport.Reflow(details.SelectMany(line => TerminalTextLayout.Wrap(line, layout.Columns)).ToArray(),
                 _pageHeight, followBottom: false);
         }
@@ -47,9 +48,9 @@ internal sealed class ApprovalPanel(InteractiveView view, IReadOnlyList<string> 
         rows.AddRange(_viewport.GetVisibleLines(_pageHeight));
         while (rows.Count < 4 + _pageHeight) rows.Add("");
         rows.Add(Ansi.Muted($"PgUp/PgDn details   {_viewport.Offset + 1}–{Math.Min(_viewport.Offset + _pageHeight, _viewport.TotalLines)}/{_viewport.TotalLines}"));
-        for (var i = 0; i < ApprovalRenderer.Options.Length; i++)
+        for (var i = 0; i < options.Count; i++)
         {
-            var label = $"{(i == _selected ? ">" : " ")} {i + 1}. {ApprovalRenderer.Options[i]}";
+            var label = $"{(i == _selected ? ">" : " ")} {options[i].Number}. {options[i].Label}";
             if (i == 0) label += "   Enter confirms";
             rows.Add(i == _selected ? Ansi.Reverse(label) : label);
         }

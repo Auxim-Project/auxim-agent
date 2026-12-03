@@ -7,6 +7,7 @@ public sealed class ChatRunner
 {
     private readonly IAuximRuntime _runtime;
     private readonly IRuntimeEventSink? _eventSink;
+    private readonly CliExecutionMode _mode;
 
     public ChatRunner(
         IAuximRuntime runtime,
@@ -18,22 +19,23 @@ public sealed class ChatRunner
 
     private readonly CliApprovalHandler _approval = new();
 
-    internal ChatRunner(IAuximRuntime runtime, IRuntimeEventSink eventSink, InteractiveView view)
+    internal ChatRunner(IAuximRuntime runtime, IRuntimeEventSink? eventSink, InteractiveView? view, CliExecutionMode mode)
         : this(runtime, eventSink)
     {
-        _approval = new CliApprovalHandler(view);
+        _mode = mode;
+        _approval = new CliApprovalHandler(view, allowRemember: mode == CliExecutionMode.Legacy);
     }
 
     public async Task<AuximChatResult> RunAsync(string prompt, CancellationToken cancellationToken = default)
     {
-        var result = await _runtime.ChatAsync(
-            new AuximChatRequest(prompt),
-            new AuximRuntimeOptions
+        var request = new AuximChatRequest(prompt);
+        var options = new AuximRuntimeOptions
         {
             EventSink = _eventSink,
             ApprovalHandler = _approval,
-        },
-            cancellationToken);
-        return result;
+        };
+        return await (_mode == CliExecutionMode.Context
+            ? _runtime.ChatInContextAsync(request, options, cancellationToken)
+            : _runtime.ChatAsync(request, options, cancellationToken));
     }
 }

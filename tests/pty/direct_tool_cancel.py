@@ -56,7 +56,7 @@ for mode in ('alternate','inline','legacy','no-color','narrow','dumb'):
  def approval():
   at=command('/tool run file.write path=/tmp/blocked content=harmless');wait('Allow',at);return at
  try:
-  wait('Message Auxim...' if fixed else 'auxim');drain(.3)
+  wait('Ask a question' if fixed else 'auxim');drain(.3)
   # Physical ETX on controlling PTY -> SIGINT while approval owns compatible flags=0.
   at=approval();assert flags[screen]==0;send('2');send('\x03');wait('Tool wait cancelled',at);alive()
   assert not (home/'tmp/blocked').exists() and not (home/'approvals.json').exists()

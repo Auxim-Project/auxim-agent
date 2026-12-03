@@ -60,7 +60,7 @@ for mode,w in [('alternate',80),('alternate',32),('inline',80),('no-color',80),(
  def messages():return [x for f in home.glob('sessions/*.json') for x in json.loads(f.read_text())['messages']]
  def active(n):return data.rfind(f'\x1b[?{n}h'.encode())>data.rfind(f'\x1b[?{n}l'.encode())
  try:
-  wait('auxim' if mode in ('inline','dumb') else 'Message Auxim...');initial=termios.tcgetattr(m);assert bool(initial[3]&termios.ISIG)==(mode!='raw-key')
+  wait('auxim' if mode in ('inline','dumb') else 'Ask a question');initial=termios.tcgetattr(m);assert bool(initial[3]&termios.ISIG)==(mode!='raw-key')
   # Encoded Ctrl+C clears the idle draft; encoded Enter submits after newline edits.
   send('discard me');send('\x1b[99;5u');alive();send('first\x1b[106;5u中文🙂');assert not calls,'Ctrl+J submitted'
   send('\x1b[13;2u');send('third');assert not calls,'Shift Enter submitted'

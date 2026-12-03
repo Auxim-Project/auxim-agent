@@ -12,6 +12,7 @@ public static class AuximApplication
         var runtimeTools = new RuntimeToolService(tools);
         var agentRunner = new AuximAgentRunner(
             DefaultAgentClientFactory.Create,
+            DefaultAgentClientFactory.CreateFromSnapshot,
             tools,
             runtimeTools);
         return new AuximRuntimeService(agentRunner, runtimeTools);

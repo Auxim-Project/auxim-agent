@@ -18,16 +18,18 @@ internal sealed class MainRunActivity
     public string? Latest => _events.LastOrDefault();
     public IEnumerable<string> Events => _events;
     public string Preview => _preview.ToString();
+    public bool PreviewClipped { get; private set; }
 
     public void Append(string text)
     {
         Stage = "Receiving model output";
-        if (_newSegment) { _preview.Clear(); _newSegment = false; }
+        if (_newSegment) { _preview.Clear(); PreviewClipped = false; _newSegment = false; }
         _preview.Append(text);
         var excess = _preview.Length - MaxPreviewCharacters;
         if (excess <= 0) return;
         if (char.IsLowSurrogate(_preview[excess])) excess++;
         _preview.Remove(0, excess);
+        PreviewClipped = true;
     }
 
     public void Observe(RuntimeEvent value)

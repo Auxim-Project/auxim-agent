@@ -207,6 +207,85 @@ public sealed class MultilinePreviewTests : IDisposable
     }
 
     [Fact]
+    public async Task MainSeparatesActivityFromMarkdownReplyAndReflowsThePreviewOnResize()
+    {
+        using var glyphs = TerminalGlyphs.UseUnicode(true);
+        using var screen = new Screen(32, 18);
+        var view = Workspace(screen);
+        view.ShowMain();
+        Assert.Contains("Describe a task", screen.Visible);
+        await using (var preview = view.BeginStreamingPreview("question"))
+        {
+            await preview.PublishAsync(new RuntimeToolStartedEvent("tool", DateTimeOffset.UtcNow,
+                new AuximRunId("test"), "call", "echo", []), default);
+            await preview.PublishAsync(Delta("live answer"), default);
+            await WaitUntilAsync(() => screen.Visible.Contains("live answer", StringComparison.Ordinal));
+            Assert.Contains("Live preview", screen.Visible);
+            Assert.DoesNotContain("Describe a task", screen.Visible);
+            await preview.FinishAsync();
+            view.EndRun(response: "**中文 🙂**\nSecond line.");
+        }
+
+        var shortReply = screen.Visible;
+        Assert.Contains("Activity · Completed", shortReply);
+        Assert.DoesNotContain("Describe a task", shortReply);
+        Assert.Contains("Started echo", shortReply);
+        Assert.True(shortReply.IndexOf("Started echo", StringComparison.Ordinal) <
+            shortReply.IndexOf("Response", StringComparison.Ordinal));
+        Assert.Contains("Response\n  中文 🙂\n  Second line.", shortReply);
+        Assert.DoesNotContain("Response  …", shortReply);
+
+        await using var next = view.BeginStreamingPreview("next question");
+        await next.FinishAsync();
+        view.EndRun(response: string.Join('\n', Enumerable.Range(0, 18).Select(i => $"第 {i:00} 行 🙂")));
+        Assert.Contains("Response  … /history", screen.Visible);
+        Assert.Contains("第 00 行 🙂", screen.Visible);
+        Assert.Contains("第 01 行 🙂", screen.Visible);
+        Assert.DoesNotContain("第 12 行 🙂", screen.Visible);
+        screen.Resize(32, 34);
+        view.PrepareInputLayout();
+        Assert.Contains("第 17 行 🙂", screen.Visible);
+        Assert.DoesNotContain("Response  … /history", screen.Visible);
+        Assert.Equal(0, screen.Clears);
+    }
+
+    [Fact]
+    public async Task HistorySubmissionKeepsHistoryAndMakesTheWholeRunErrorScrollable()
+    {
+        using var screen = new Screen(32, 18);
+        var view = Workspace(screen);
+        view.ShowMain();
+        await using (var first = view.BeginStreamingPreview("first question"))
+        {
+            await OpenLiveHistory(first);
+            await first.FinishAsync("cancelled");
+            view.EndRun("Cancelled");
+        }
+
+        view.PrepareConversation();
+        Assert.Equal(InteractivePage.History, view.Page);
+        await using var preview = view.BeginStreamingPreview("second question");
+        await preview.PublishAsync(Delta("live second reply"), default);
+        await WaitUntilAsync(() => screen.Visible.Contains("live second reply", StringComparison.Ordinal));
+        Assert.Contains("AUXIM / History", screen.Visible);
+
+        await preview.FinishAsync("failed");
+        var details = string.Join('\n', Enumerable.Repeat("中文🙂 provider detail", 30));
+        view.EndRun(status: "Run failed", error: $"HTTP 402\n{details}\nend of provider details");
+        Assert.Equal(InteractivePage.History, view.Page);
+        Assert.Contains("Error: HTTP 402", screen.Visible);
+        Assert.DoesNotContain("end of provider details", screen.Visible);
+        view.ScrollTranscript(1000, static () => { });
+        Assert.Contains("end of provider details", screen.Visible);
+
+        view.NavigateBack();
+        Assert.Equal(InteractivePage.Main, view.Page);
+        view.PrintHistory([]);
+        Assert.Contains("Error: HTTP 402", screen.Visible);
+        Assert.Equal(0, screen.Clears);
+    }
+
+    [Fact]
     public async Task WorkspaceObservesResizeWithoutADeltaButPausesPaintingDuringApproval()
     {
         using var screen = new Screen(80, 24);

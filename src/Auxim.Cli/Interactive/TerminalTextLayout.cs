@@ -370,7 +370,7 @@ internal sealed record InputProjection(IReadOnlyList<InputVisualRow> Rows, int C
         {
             var text = first + i < Rows.Count ? Rows[first + i].Text : "";
             var placeholder = empty && i == 0;
-            if (placeholder) text += " Message Auxim...";
+            if (placeholder) text += " " + ConsoleTheme.ComposerPlaceholder;
             if (first + i < Rows.Count && selectionStart != selectionEnd)
                 text = SelectedRow(first + i, selectionStart, selectionEnd, Ansi.ControlSequencesEnabled);
             text = layout.InputColumns <= 0 ? "" : TerminalTextLayout.WrapStyled(text, layout.InputColumns)[0];
